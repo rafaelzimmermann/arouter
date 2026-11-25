@@ -1,6 +1,6 @@
 # Model classification and weekly ranking plan
 
-**Status:** proposed
+**Status:** implementation started — step 1 partially implemented
 **Scope:** task-specific model classification, provider abstraction, normalized
 evaluation, and weekly automatic configuration of routing candidates.
 
@@ -287,6 +287,59 @@ refusal measurements with their sample counts.
 6. **Automatic weekly activation:** add timer installation, locks, bounded
    evaluation spend, atomic publication, history, rollback, and monitoring.
 7. **Latency policy:** introduce fast once representative task latency data exists.
+
+### Implementation progress
+
+Initial step-1 contracts are implemented in `src/ranking/`:
+
+- `schema.rs`: use cases, selection policies, task-route parsing (not serving),
+  variants, offerings, explicit unknown pricing, and evaluation evidence.
+- `provider.rs`: explicit complete/partial/unsupported/failed fetch results and
+  an opt-in bridge from legacy discovery records. Canonical identity and opaque
+  account references must be supplied explicitly; credentials are not copied.
+- `evidence.rs`: evidence-source contracts and exact/ambiguous/unknown identity
+  resolution. Offering evidence records both offering ID and evaluated variant
+  key; reuse requires both identities to match.
+- `catalog.rs`: opt-in OpenAI-compatible HTTP catalog intake and strict
+  OpenRouter-style per-token USD normalization, including cached-input rates.
+  Invalid rates and unsupported pricing extensions remain unknown with partial
+  diagnostics; duplicate model identities are quarantined. No canonical identity
+  is inferred from catalog names.
+
+Serving behavior remains unchanged. Optional `[[ranking.models]]` mappings in
+`src/config.rs` now supply explicit canonical identity, opaque account references,
+and versioned evaluation setup. The offline config bridge preserves unknown
+prices rather than importing legacy zero defaults. Structural pricing/evidence
+validation rejects invalid numeric values and variant-level refusal metrics.
+
+Example (the model must already exist in `[[models]]`):
+
+```toml
+[[ranking.models]]
+model_id = "provider/model"
+canonical_id = "vendor/model"
+account_ref = "production-account"
+evaluation_setup = "tools-v1"
+# Optional: revision, reasoning_effort, quantization,
+# input_per_mtok, output_per_mtok (USD; omission means unknown).
+```
+
+Unit tests cover identity, pricing, evidence validation, and discovery bridging.
+`tests/ranking.rs` integrates TOML loading, offline record generation, serialization,
+invalid mapping rejection, and legacy registry selection compatibility. Existing
+`tests/e2e.rs` remains the serving regression suite.
+
+Step 1 is not complete: richer capability knowledge, pricing tiers, evidence
+provenance/coverage, concrete provider adapters, and reuse of quota integrations
+remain outstanding.
+The legacy discovery bridge still consumes existing normalized prices; the new
+catalog intake independently validates raw provider rates. Unit fixtures cover
+units, unknown and zero prices, malformed rates, unsupported tiers, malformed
+catalogs, and duplicates. A local HTTP integration test covers successful rows,
+partial pricing failures, HTTP/JSON failures, and sanitized diagnostics. Tiered
+and other billable pricing is deliberately unsupported, not silently flattened.
+No ranking CLI, scoring, snapshot publication, or task-route dispatch is enabled
+yet.
 
 ## Validation and acceptance
 

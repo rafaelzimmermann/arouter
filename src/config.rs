@@ -228,6 +228,8 @@ pub struct Config {
     pub server: ServerConfig,
     pub grades: GradesConfig,
     pub routing: RoutingConfig,
+    /// Offline identity mappings only; does not enable task routing.
+    pub ranking: RankingConfig,
     /// Upstream deadlines (review F5): a connected but stalled upstream
     /// must never block failover — headers, body reads, and SSE chunk
     /// gaps are all bounded, and the candidate list is capped.
@@ -253,6 +255,72 @@ pub struct Config {
     /// E10a web interface: static shell, sessions, first-access admin setup.
     #[serde(default)]
     pub web: WebConfig,
+}
+
+/// Offline ranking metadata, independent of serving route configuration.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct RankingConfig {
+    pub models: Vec<RankingModelConfig>,
+}
+
+/// Explicit identity mapping for a configured model. Prices are separate
+/// from legacy costs because omitted legacy costs deserialize as zero.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RankingModelConfig {
+    pub model_id: String,
+    pub canonical_id: String,
+    pub account_ref: String,
+    pub revision: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub quantization: Option<String>,
+    pub evaluation_setup: String,
+    pub input_per_mtok: Option<f64>,
+    pub output_per_mtok: Option<f64>,
+}
+
+impl RankingConfig {
+    pub fn validate(&self, models: &[ModelConfig]) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        for mapping in &self.models {
+            if !seen.insert(&mapping.model_id) {
+                return Err("ranking: duplicate model mapping".into());
+            }
+            if models.iter().filter(|m| m.id == mapping.model_id).count() != 1 {
+                return Err("ranking: model_id must identify exactly one configured model".into());
+            }
+            if mapping.canonical_id.trim().is_empty()
+                || mapping.evaluation_setup.trim().is_empty()
+                || [
+                    &mapping.revision,
+                    &mapping.reasoning_effort,
+                    &mapping.quantization,
+                ]
+                .iter()
+                .any(|v| v.as_ref().is_some_and(|s| s.trim().is_empty()))
+            {
+                return Err("ranking: identity fields must not be blank".into());
+            }
+            if mapping.account_ref.is_empty()
+                || !mapping
+                    .account_ref
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err("ranking: account_ref must be an opaque alphanumeric identifier (., _, - allowed)".into());
+            }
+            for value in [mapping.input_per_mtok, mapping.output_per_mtok]
+                .into_iter()
+                .flatten()
+            {
+                if !value.is_finite() || value < 0.0 {
+                    return Err("ranking: token prices must be finite and nonnegative".into());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `[web]` — the web shell and its session policy (review: "sessions
@@ -1012,6 +1080,7 @@ impl Config {
             }
         }
         self.timeouts.validate()?;
+        self.ranking.validate(&self.models)?;
         Ok(())
     }
 }

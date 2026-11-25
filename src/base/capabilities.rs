@@ -10,7 +10,7 @@
 use serde::Deserialize;
 
 /// Additive capability flags. `Capabilities::default()` is empty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Capabilities(u8);
 
 impl Capabilities {

@@ -32,6 +32,14 @@ pub mod routing {
     pub mod registry;
 }
 
+/// Offline ranking contracts; not used by the serving selection path yet.
+pub mod ranking {
+    pub mod catalog;
+    pub mod evidence;
+    pub mod provider;
+    pub mod schema;
+}
+
 /// Dynamic routing state: quota windows, quota engine, health breaker,
 /// and local-engine residency.
 pub mod state {

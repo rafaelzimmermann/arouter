@@ -1,0 +1,183 @@
+//! Offline ranking configuration integration with the unchanged registry.
+use arouter::{
+    config::{Config, KeyStore},
+    ranking::provider,
+    registry::Registry,
+};
+
+const BASE: &str = r#"
+[[models]]
+id = "p/model"
+grade = "A"
+pool = ["quota"]
+base_url = "https://example.test/v1"
+auth = "key:do-not-persist"
+"#;
+const MAPPING: &str = r#"
+[[ranking.models]]
+model_id = "p/model"
+canonical_id = "canonical/model"
+account_ref = "account-1"
+evaluation_setup = "tools-v1"
+"#;
+
+#[test]
+fn mapping_does_not_change_serving_and_preserves_unknown_prices() {
+    let legacy: Config = toml::from_str(BASE).unwrap();
+    let cfg: Config = toml::from_str(&format!("{BASE}{MAPPING}")).unwrap();
+    let records = provider::from_config(&cfg).unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].pricing.complete_for_paid());
+    assert!(!serde_json::to_string(&records)
+        .unwrap()
+        .contains("do-not-persist"));
+    assert!(provider::from_config(&legacy).unwrap().is_empty());
+    let keys = KeyStore::default();
+    let before = Registry::from_config(&legacy, &keys).unwrap();
+    let after = Registry::from_config(&cfg, &keys).unwrap();
+    let request = before.ladder.parse_request("A").unwrap();
+    let ids = |r: &Registry| {
+        r.attempt_list("default", "quota", &request)
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&before), ids(&after));
+    assert_eq!(after.models[0].api_key.as_deref(), Some("do-not-persist"));
+    assert!(after.direct_model("arouter-coding-best").is_none());
+}
+
+#[test]
+fn invalid_mappings_fail_before_records_are_created() {
+    for mapping in [
+        MAPPING.replace("p/model", "p/missing"),
+        MAPPING.replace("account-1", "key:secret"),
+        MAPPING.replace("tools-v1", ""),
+        format!("{MAPPING}\ninput_per_mtok = nan"),
+        format!("{MAPPING}\noutput_per_mtok = -1"),
+        format!("{MAPPING}{MAPPING}"),
+    ] {
+        let cfg: Config = toml::from_str(&format!("{BASE}{mapping}")).unwrap();
+        assert!(provider::from_config(&cfg).is_err());
+    }
+    assert!(toml::from_str::<Config>(&format!("{BASE}{MAPPING}\nauto_apply = true")).is_err());
+}
+
+#[test]
+fn persisted_offering_evidence_is_bound_to_the_evaluated_variant() {
+    use arouter::ranking::schema::*;
+    let cfg: Config = toml::from_str(&format!("{BASE}{MAPPING}")).unwrap();
+    let original = provider::from_config(&cfg).unwrap().remove(0);
+    let evidence = EvaluationEvidence {
+        subject: EvidenceSubject::for_offering(&original),
+        use_case: UseCase::SecurityInvestigation,
+        source: "reviewed-fixtures".into(),
+        source_kind: EvidenceSourceKind::LocalEvaluation,
+        recipe_version: "v1".into(),
+        measurements: Measurements {
+            samples: 20,
+            unnecessary_refusal_rate: Some(0.1),
+            useful_completion_rate: Some(0.8),
+            ..Measurements::default()
+        },
+        observed_at_unix: 42,
+        confidence: Confidence::Low,
+    };
+    let json = serde_json::to_string(&evidence).unwrap();
+    let restored: EvaluationEvidence = serde_json::from_str(&json).unwrap();
+    restored.validate().unwrap();
+    assert_eq!(restored, evidence);
+    assert!(restored.subject.matches_offering(&original));
+    for mapping in [
+        format!("{MAPPING}\nrevision = \"r2\""),
+        format!("{MAPPING}\nreasoning_effort = \"high\""),
+        format!("{MAPPING}\nquantization = \"q4\""),
+        MAPPING.replace("tools-v1", "tools-v2"),
+    ] {
+        let cfg: Config = toml::from_str(&format!("{BASE}{mapping}")).unwrap();
+        let changed = provider::from_config(&cfg).unwrap().remove(0);
+        assert_eq!(changed.id(), original.id());
+        assert!(!restored.subject.matches_offering(&changed));
+    }
+    let mut changed = original.clone();
+    changed.account = "another-account".into();
+    assert_eq!(changed.variant_key(), original.variant_key());
+    assert!(!restored.subject.matches_offering(&changed));
+    changed = original.clone();
+    changed.pricing = Pricing::from_costs(2.0, 3.0);
+    assert!(restored.subject.matches_offering(&changed));
+}
+
+#[tokio::test]
+async fn http_catalog_intake_preserves_partial_failures_and_redacts_errors() {
+    use arouter::ranking::{catalog::fetch_openai_catalog, provider::Fetch};
+    use axum::{routing::get, Json, Router};
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async {
+                Json(serde_json::json!({"data": [
+                    {"id":"priced", "pricing":{"prompt":"0.000002", "completion":"0.000004"}},
+                    {"id":"bad-price", "pricing":{"prompt":"NaN"}},
+                    {"id":"unpriced"}
+                ]}))
+            }),
+        )
+        .route(
+            "/denied",
+            get(|| async { (axum::http::StatusCode::UNAUTHORIZED, "private response") }),
+        )
+        .route("/invalid", get(|| async { "private invalid JSON" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let result = fetch_openai_catalog(
+        client
+            .get(format!("http://{address}/models"))
+            .bearer_auth("private-key"),
+        123,
+    )
+    .await;
+    let Fetch::Partial { data, errors } = result else {
+        panic!("expected partial catalog")
+    };
+    assert_eq!(data.len(), 3);
+    assert_eq!(errors.len(), 1);
+    assert!(!data[0].pricing.complete_for_paid());
+    assert_eq!(data[1].pricing.uncached_input_per_mtok, Some(2.0));
+    assert_eq!(data[1].pricing.output_per_mtok, Some(4.0));
+    assert!(data[2].pricing.is_unknown());
+    for path in ["denied", "invalid"] {
+        let result = fetch_openai_catalog(
+            client.get(format!("http://{address}/{path}?key=private-key")),
+            123,
+        )
+        .await;
+        let Fetch::Failed { message } = result else {
+            panic!("expected failure")
+        };
+        assert!(!message.contains("private"));
+        assert!(!message.contains(&address.to_string()));
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn explicit_prices_and_setup_survive_serialization() {
+    let cfg: Config = toml::from_str(&format!(
+        "{BASE}{MAPPING}\ninput_per_mtok = 0.0\noutput_per_mtok = 2.0"
+    ))
+    .unwrap();
+    let records = provider::from_config(&cfg).unwrap();
+    assert!(records[0].pricing.complete_for_paid());
+    let json = serde_json::to_string(&records[0]).unwrap();
+    let back: arouter::ranking::schema::ProviderOffering = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, records[0]);
+    let mut changed = back.variant.clone();
+    changed.evaluation_setup = Some("tools-v2".into());
+    assert_ne!(changed.key(), back.variant_key());
+}
