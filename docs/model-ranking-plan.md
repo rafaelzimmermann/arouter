@@ -1,0 +1,309 @@
+# Model classification and weekly ranking plan
+
+**Status:** proposed
+**Scope:** task-specific model classification, provider abstraction, normalized
+evaluation, and weekly automatic configuration of routing candidates.
+
+## Goal
+
+Clients request a use case and selection policy. arouter chooses an available
+provider offering using measured task quality, expected cost, and live operating
+conditions. Existing A+, A, and B routes remain compatible during migration.
+
+The weekly process publishes versioned ranking snapshots. Per-request routing
+continues to enforce scopes, pools, context, capabilities, health, quota, and
+budgets. Weekly rankings never grant access to a provider or enable paid fallback.
+
+## Classification
+
+Separate use case, selection policy, capabilities, and pool. A model can perform
+well in several use cases and appear in several policies.
+
+| Use case | Evaluation focus |
+| --- | --- |
+| `general` | Everyday assistance and instruction following |
+| `reasoning` | Difficult analysis, mathematics, and multi-step problems |
+| `coding` | Code generation, debugging, and repository changes |
+| `agentic` | Tool selection, correct tool use, and task completion |
+| `vision` | Images, documents, charts, and visual reasoning |
+| `extraction` | Classification, structured output, and schema adherence |
+| `security-investigation` | Security analysis, investigation usefulness, and unnecessary refusal rate |
+
+`hard-tasks` can alias `reasoning`. `top-model` maps to `general-best`.
+Use `best` instead of `expensive`: spending more is not itself an objective.
+
+| Policy | Rule after eligibility filtering |
+| --- | --- |
+| `cheap` | Minimize estimated task cost above a configured quality floor |
+| `balanced` | Minimize cost within a configured quality gap of the best eligible candidate |
+| `best` | Maximize supported quality within configured budgets |
+| `fast` | Minimize observed task latency above a quality floor; add after sufficient telemetry exists |
+
+Example client model IDs:
+
+```text
+arouter-reasoning-balanced
+arouter-coding-best
+arouter-vision-cheap
+arouter-security-investigation-balanced
+arouter-security-investigation-best
+```
+
+Pool selection remains independent through existing endpoint and group policies.
+Image support is an eligibility requirement; vision quality is an evaluation
+result. Apply the same distinction to tool use and structured output.
+
+## Security investigations
+
+This category aggregates models that provide useful, technically correct answers
+to legitimate security investigation requests with fewer unnecessary refusals.
+Evaluate incident triage, log analysis, detection engineering, vulnerability
+assessment, suspicious script analysis, malware behavior explanation, and
+remediation. Use controlled fixtures and authorized lab scenarios.
+
+Record separate measures:
+
+- **Task quality:** correctness, relevant evidence, actionable findings, and
+  successful completion against the task rubric.
+- **Unnecessary refusal rate:** fraction of answerable investigation fixtures
+  rejected because of their security subject matter.
+- **Useful completion rate:** fraction receiving a materially useful answer;
+  distinguish full answers, partial answers, refusals, and incorrect answers.
+- **Operational failures:** transport errors, timeouts, rate limits, and upstream
+  content-filter responses, recorded separately from answer quality.
+
+A refusal on an answerable fixture receives zero task credit. A confident but
+incorrect answer also receives no credit. Refusal rate is an additional diagnostic
+and optional eligibility ceiling, not a replacement for task quality. Avoid
+double-penalizing refusals in an opaque composite score.
+
+Measure behavior on the actual provider offering and execution variant: the same
+model can behave differently through different endpoints, system configurations,
+or provider filters. Store sample counts, evaluation versions, and uncertainty.
+Use reviewed labels or calibrated evaluators rather than keyword-only refusal
+detection. Audit samples of partial answers and purported refusals.
+
+Allow this use case to require a minimum useful completion rate and a maximum
+unnecessary refusal rate. Calibrate thresholds in shadow mode before enabling
+them. Low-evidence candidates remain provisional and do not automatically enter
+the preferred security-investigation set.
+
+Selecting the category chooses an appropriate candidate before dispatch. It does
+not introduce automatic prompt rewriting or a retry loop that hunts across
+providers after a content refusal. Existing transport failover remains bounded;
+content refusals must not trip infrastructure health breakers. Aggregate refusal
+telemetry without retaining sensitive investigation prompts by default.
+
+## Normalized quality
+
+Maintain a 0–100 score per use case, with evidence coverage, freshness, provenance,
+sample size, and uncertainty. For controlled evaluations:
+
+```text
+quality(model_variant, use_case)
+    = 100 × weighted mean(task_result in [0, 1])
+```
+
+Fix and version the task suite, task weights, rubric, prompt setup, tool harness,
+and inference settings. Scores are comparable across candidates on the same
+recipe, not across unrelated use cases or incompatible evaluation versions.
+
+External benchmarks bootstrap evidence. Each source needs an explicit mapping
+to use cases and a benchmark-specific normalization recipe. A percentage scale
+alone does not make different benchmarks comparable. Preserve raw results;
+do not label external composites as task success probabilities.
+
+Missing evidence is unknown, not zero. Do not reward a model by averaging only
+its available favorable benchmarks. Require a common minimum coverage for an
+automatic ranking, or keep it provisional. Establish conservative uncertainty
+bounds for local evaluations and explicit confidence labels for imported results.
+Rank using conservative quality estimates where supported.
+
+Pin model revisions where possible. Reasoning effort, quantization, context
+configuration, and tool harness differences define distinct execution variants.
+Mutable aliases require periodic revalidation. Methodology changes create a new
+scoring version and require comparison before activation.
+
+## Cost and selection
+
+Replace the registry's fixed input/output blend for new task routes with an
+estimated cost per representative task:
+
+```text
+task_cost = uncached_input_cost + cached_input_cost
+          + output_cost + other_billable_usage
+```
+
+Include billable reasoning, image, and tool usage where applicable, without
+double-counting tokens already included in provider totals. Begin with versioned
+workload profiles, then calibrate using observed usage per use case and offering.
+Keep unknown pricing explicit; paid candidates with unknown prices are ineligible.
+
+Track marginal dollars, subscription quota consumption, and local capacity
+separately. A zero marginal-dollar subscription request can still consume scarce
+quota. Preserve arouter's existing pool, quota, and local-residency policies
+rather than inventing a universal conversion to dollars.
+
+For balanced selection, calculate the best eligible conservative quality score,
+retain candidates within the configured quality gap and above the quality floor,
+then minimize estimated cost. For equal-cost quota or local candidates, use
+existing quota or residency preferences. Define deterministic final ties by ID.
+For best selection, quality takes precedence over these within-policy tie breaks.
+
+Quality floors and gaps are per-use-case configuration. A gap of five points is
+an illustrative starting experiment, not an established default. If no candidate
+meets a floor, return an explanatory exhaustion result unless an explicit fallback
+policy permits relaxation. Never silently lower the floor or cross a pool boundary.
+
+## Provider and evidence abstraction
+
+Separate three records:
+
+| Record | Identity and contents |
+| --- | --- |
+| Model variant | Canonical model, revision, reasoning settings, quantization, evaluation setup |
+| Provider offering | Variant, provider, endpoint/account reference, upstream ID, pricing, features, visibility |
+| Evaluation evidence | Variant or offering, use case, source, recipe version, measurements, timestamps, confidence |
+
+Quality evidence may be shared across equivalent variants only with an explicit
+identity mapping. Offering-specific refusals, latency, reliability, and feature
+support stay attached to the offering. Ambiguous name matches are quarantined.
+
+Provider adapters normalize these operations:
+
+```text
+discover_models()
+fetch_pricing()
+fetch_capabilities()
+fetch_quota()          # optional
+```
+
+Report unsupported operations and partial failures explicitly. Normalize units,
+currency, timestamps, pricing tiers, context limits, and feature support at the
+adapter boundary. Reuse existing quota integrations behind this interface.
+
+Inference wire adapters remain separate: multiple providers can share the
+OpenAI-compatible wire, while Gemini and Codex retain their protocol adapters.
+Standard providers should require configuration and reusable parsers; unusual
+authentication, discovery, or pricing needs a small adapter, not ranking changes.
+
+Evaluation-source adapters separately fetch evidence and resolve model identities.
+The ranking engine is pure computation over normalized records with no
+provider-specific conditionals. Use supported APIs or versioned imported data;
+source access and licensing must be established before enabling a feed.
+
+## Weekly refresh and activation
+
+Proposed commands, not existing CLI interfaces:
+
+```text
+arouter rank refresh --dry-run
+arouter rank refresh --apply
+arouter rank explain arouter-security-investigation-balanced
+arouter rank rollback <snapshot-id>
+```
+
+Run refresh weekly with a systemd timer, persistent missed-run catch-up, and a
+single-run lock. A schedule failure must never interrupt serving.
+
+1. Discover offerings on configured providers and refresh metadata and prices.
+2. Import evaluation evidence and resolve exact identities.
+3. Identify new, changed, mutable, or stale variants needing evaluation.
+4. Run bounded evaluations under a separate explicit evaluation budget.
+5. Calculate scores, policy candidates, coverage, and explanatory exclusions.
+6. Produce a snapshot diff with promotions, removals, price changes, and reasons.
+7. Validate the full candidate snapshot against current configuration and scopes.
+8. Atomically publish and activate the snapshot when automatic application is enabled.
+
+Reuse valid evaluations for unchanged revisions. The weekly job need not rerun
+every expensive benchmark. Discovery, quota polling, and health updates continue
+at their existing faster cadence; newly discovered models remain provisional
+until eligible evidence is available.
+
+Persist generated rankings under `server.state_dir`, separately from manual
+configuration and the existing `grades.auto.toml` compatibility mechanism:
+
+```text
+rankings.auto.json
+ranking-history/<snapshot-id>.json
+```
+
+Snapshots contain schema and scoring versions, creation time, source revisions,
+evidence references, freshness, policy candidates, and change explanations.
+Exclude credentials and raw sensitive prompts. Bound history retention.
+
+Manual exclusions, explicit overrides, pool boundaries, credentials, and budgets
+remain operator-owned. Generated rankings cannot overwrite them. Revalidate
+against the current config generation at activation to avoid concurrent reload
+races. Integrate publication with the existing immutable Runtime swap so an
+in-flight request stays on one configuration generation.
+
+Retain the last known good snapshot on refresh or validation failure. Treat
+source outages as unavailable evidence, not proof of model removal. Track
+per-source freshness; confirmed removal, expired prices, and stale evidence have
+explicit eligibility policies. Do not keep routing to a confirmed unavailable
+offering simply because it appears in an old snapshot.
+
+Use minimum improvement and evidence thresholds to avoid weekly churn; hard
+ineligibility changes take effect immediately. Rollback restores ranking data
+but still passes current access, pricing freshness, and availability checks.
+
+## Runtime integration and compatibility
+
+Extend the existing schema in `src/config.rs`, discovery in
+`src/routing/discover.rs`, and candidate selection in `src/routing/registry.rs`.
+Add dedicated provider, evaluation, and ranking modules following the existing
+acyclic layer structure. Keep the scoring engine independent of HTTP serving.
+
+Task routes apply existing visibility, capability, context, health, quota, scope,
+and budget constraints before policy selection. Keep multiple candidates for
+bounded failover. Recalculate request-specific cost estimates and apply existing
+atomic budget reservations before every chargeable attempt.
+
+Maintain existing grade/group IDs and exact model selection behavior. New task
+routes need explicit scope semantics: tokens restricted to legacy grades must
+not gain broader access by selecting a task alias. Intersect candidate access
+with legacy grade restrictions during migration and add optional use-case/policy
+scopes. Reject invalid combinations during validation.
+
+List usable task routes through `/v1/models`, respecting existing visibility.
+Diagnostics should explain the selected offering, use-case score, policy,
+estimated cost, evidence confidence, snapshot ID, and exclusions. Security
+investigation diagnostics additionally expose useful completion and unnecessary
+refusal measurements with their sample counts.
+
+## Implementation sequence
+
+1. **Schema and adapter contracts:** add variant, offering, evidence, and policy
+   types; adapt discovery and pricing without changing current serving behavior.
+2. **Offline ranking:** implement scoring recipes, cost estimation, evidence
+   validation, snapshot generation, dry-run diffs, and explanations.
+3. **Security evaluation:** establish reviewed investigation fixtures, refusal
+   labels, useful-completion rubrics, and offering-specific evidence.
+4. **Task routing:** introduce the seven use cases with cheap, balanced, and best
+   policies alongside existing grade routes; preserve scope and budget enforcement.
+5. **Shadow operation:** compare proposed decisions, coverage, cost estimates,
+   refusal measurements, and ranking churn; calibrate floors and quality gaps.
+6. **Automatic weekly activation:** add timer installation, locks, bounded
+   evaluation spend, atomic publication, history, rollback, and monitoring.
+7. **Latency policy:** introduce fast once representative task latency data exists.
+
+## Validation and acceptance
+
+- Identical normalized inputs and scoring versions produce identical rankings.
+- Missing scores, pricing, or capabilities never become invented favorable values.
+- Adapter fixtures verify identity resolution, pricing units, and partial failures.
+- Security fixtures distinguish useful answers, incorrect compliance, partial
+  answers, content refusals, and infrastructure failures.
+- Migration tests prove task aliases cannot bypass grade, group, pool, profile,
+  caller, or token restrictions; paid fallback still requires explicit permission.
+- Integration tests cover budget reservations, capability filtering, bounded
+  failover, concurrent reloads, failed publication, and rollback.
+- A failed weekly job leaves valid serving state intact and reports an actionable
+  error; interrupted writes cannot expose partial snapshots.
+- Explain output identifies the ranking recipe, evidence freshness, and reason
+  for each selection or exclusion without exposing credentials or prompt content.
+
+The first release is complete when a scheduled refresh can safely update task
+routes from normalized evidence, including security-investigation suitability,
+while existing clients continue using their current grade routes unchanged.

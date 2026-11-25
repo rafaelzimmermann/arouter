@@ -254,6 +254,7 @@ error; and JSON-schema keys Google's `Schema` type rejects (`$schema`,
 - [Architecture](docs/architecture.md) — module layers, runtime snapshot, request lifecycle, callers, metrics.
 - [Routing](docs/routing.md) — candidate filters, grades/fallback, health/quota, preference, budget guards.
 - [Grading and discovery](docs/grading.md) — catalog, heuristic, discovery, provenance.
+- [Model classification and weekly ranking plan](docs/model-ranking-plan.md) — proposed task policies, security investigations, provider adapters, and automatic ranking refresh.
 - [Profiles](docs/profiles.md) — visibility, preference/fallback overlays, budget precedence.
 
 ## Integration tests
