@@ -114,12 +114,6 @@ fn parse_pricing(value: Option<&Value>) -> Result<Pricing, ()> {
         return Ok(Pricing::unknown());
     };
     let object = value.as_object().ok_or(())?;
-    if object
-        .keys()
-        .any(|key| !matches!(key.as_str(), "prompt" | "completion" | "input_cache_read"))
-    {
-        return Err(());
-    }
     let rate = |key: &str| -> Result<Option<f64>, ()> {
         let Some(value) = object.get(key).filter(|v| !v.is_null()) else {
             return Ok(None);
@@ -135,6 +129,22 @@ fn parse_pricing(value: Option<&Value>) -> Result<Pricing, ()> {
         }
         Ok(Some(per_million))
     };
+    for key in object.keys() {
+        match key.as_str() {
+            "prompt" | "completion" | "input_cache_read" => {}
+            // Standard OpenRouter fields not yet represented by our cost
+            // estimator. An explicit zero adds no charge regardless of unit;
+            // null, malformed, or nonzero values must remain unsupported.
+            "request" | "image" | "web_search" | "internal_reasoning" | "input_cache_write"
+            | "audio" | "input_audio_cache" => {
+                if rate(key)? != Some(0.0) {
+                    return Err(());
+                }
+            }
+            // Includes conditional/tiered pricing and unknown future fields.
+            _ => return Err(()),
+        }
+    }
     Ok(Pricing {
         uncached_input_per_mtok: rate("prompt")?,
         output_per_mtok: rate("completion")?,
@@ -167,6 +177,53 @@ mod tests {
         assert_eq!(rows[1].pricing.cached_input_per_mtok, Some(0.0));
         assert_eq!(rows[1].pricing.observed_at_unix, Some(42));
         assert!(rows[2].pricing.is_unknown());
+    }
+
+    #[test]
+    fn standard_zero_charge_fields_preserve_token_prices() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/openrouter-catalog.json"))
+                .unwrap();
+        let Fetch::Complete(rows) = parse_openai_catalog(&fixture, 42) else {
+            panic!("standard zero charges should be supported")
+        };
+        assert_eq!(rows[0].pricing.uncached_input_per_mtok, Some(2.0));
+        assert_eq!(rows[0].pricing.output_per_mtok, Some(8.0));
+        assert_eq!(rows[0].pricing.cached_input_per_mtok, Some(0.5));
+        assert!(rows[0].pricing.complete_for_paid());
+        for key in [
+            "request",
+            "image",
+            "web_search",
+            "internal_reasoning",
+            "input_cache_write",
+            "audio",
+            "input_audio_cache",
+        ] {
+            for value in [
+                json!("0.01"),
+                json!(-1),
+                json!(null),
+                json!("NaN"),
+                json!(false),
+                json!({"tier":0}),
+            ] {
+                let mut changed = fixture.clone();
+                changed["data"][0]["pricing"][key] = value;
+                let Fetch::Partial { data, .. } = parse_openai_catalog(&changed, 42) else {
+                    panic!("unsupported charge must be partial")
+                };
+                assert!(data[0].pricing.is_unknown());
+            }
+        }
+        for key in ["unknown_charge", "tiers"] {
+            let mut changed = fixture.clone();
+            changed["data"][0]["pricing"][key] = json!(0);
+            assert!(matches!(
+                parse_openai_catalog(&changed, 42),
+                Fetch::Partial { .. }
+            ));
+        }
     }
 
     #[test]

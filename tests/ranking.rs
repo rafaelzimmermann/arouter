@@ -127,6 +127,17 @@ async fn http_catalog_intake_preserves_partial_failures_and_redacts_errors() {
             "/denied",
             get(|| async { (axum::http::StatusCode::UNAUTHORIZED, "private response") }),
         )
+        .route(
+            "/standard",
+            get(|| async {
+                Json(
+                    serde_json::from_str::<serde_json::Value>(include_str!(
+                        "fixtures/openrouter-catalog.json"
+                    ))
+                    .unwrap(),
+                )
+            }),
+        )
         .route("/invalid", get(|| async { "private invalid JSON" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -134,6 +145,14 @@ async fn http_catalog_intake_preserves_partial_failures_and_redacts_errors() {
         axum::serve(listener, app).await.unwrap();
     });
     let client = reqwest::Client::new();
+    let standard =
+        fetch_openai_catalog(client.get(format!("http://{address}/standard")), 123).await;
+    let Fetch::Complete(rows) = standard else {
+        panic!("standard pricing fields must not invalidate prices")
+    };
+    assert!(rows[0].pricing.complete_for_paid());
+    assert_eq!(rows[0].pricing.uncached_input_per_mtok, Some(2.0));
+    assert_eq!(rows[0].pricing.output_per_mtok, Some(8.0));
     let result = fetch_openai_catalog(
         client
             .get(format!("http://{address}/models"))
