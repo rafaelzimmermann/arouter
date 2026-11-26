@@ -36,6 +36,7 @@ pub mod routing {
 pub mod ranking {
     pub mod catalog;
     pub mod evidence;
+    pub mod openai;
     pub mod provider;
     pub mod schema;
 }

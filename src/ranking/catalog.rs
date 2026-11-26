@@ -4,11 +4,14 @@
 use super::{provider::Fetch, schema::Pricing};
 use serde_json::Value;
 
+pub use super::schema::{OfferingCapabilities as CatalogCapabilities, Support};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogModel {
     pub upstream_id: String,
     pub context_tokens: Option<u64>,
     pub pricing: Pricing,
+    pub capabilities: CatalogCapabilities,
 }
 
 /// Fetch a configured catalog URL. Credentials belong on the request builder,
@@ -93,10 +96,12 @@ pub fn parse_openai_catalog(json: &Value, observed_at_unix: u64) -> Fetch<Vec<Ca
             }
         };
         pricing.observed_at_unix = Some(observed_at_unix);
+        let capabilities = parse_capabilities(row, index, &mut errors);
         data.push(CatalogModel {
             upstream_id: id.to_owned(),
             context_tokens,
             pricing,
+            capabilities,
         });
     }
     // Neither copy of an ambiguous duplicate is authoritative.
@@ -106,6 +111,55 @@ pub fn parse_openai_catalog(json: &Value, observed_at_unix: u64) -> Fetch<Vec<Ca
         Fetch::Complete(data)
     } else {
         Fetch::Partial { data, errors }
+    }
+}
+
+fn parse_capabilities(row: &Value, index: usize, errors: &mut Vec<String>) -> CatalogCapabilities {
+    // These provider fields are exhaustive declarations when present. A
+    // malformed declaration is unknown, never a negative support assertion.
+    fn declaration<'a>(
+        value: Option<&'a Value>,
+        index: usize,
+        field: &str,
+        errors: &mut Vec<String>,
+    ) -> Option<Vec<&'a str>> {
+        match value {
+            None | Some(Value::Null) => None,
+            Some(value) => match value
+                .as_array()
+                .and_then(|values| values.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+            {
+                Some(values) => Some(values),
+                None => {
+                    errors.push(format!("row {index}: invalid {field} declaration"));
+                    None
+                }
+            },
+        }
+    }
+    let modalities = declaration(
+        row.pointer("/architecture/input_modalities"),
+        index,
+        "input modalities",
+        errors,
+    );
+    let parameters = declaration(
+        row.get("supported_parameters"),
+        index,
+        "supported parameters",
+        errors,
+    );
+    let support = |values: &Option<Vec<&str>>, token: &str| match values {
+        None => Support::Unknown,
+        Some(values) if values.contains(&token) => Support::Supported,
+        Some(_) => Support::Unsupported,
+    };
+    CatalogCapabilities {
+        vision: support(&modalities, "image"),
+        tools: support(&parameters, "tools"),
+        // response_format alone may mean JSON mode, not schema adherence.
+        structured_output: support(&parameters, "structured_outputs"),
+        reasoning: support(&parameters, "reasoning"),
     }
 }
 
@@ -157,6 +211,56 @@ fn parse_pricing(value: Option<&Value>) -> Result<Pricing, ()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn capability_declarations_distinguish_unknown_from_unsupported() {
+        let Fetch::Complete(rows) = parse_openai_catalog(
+            &json!({"data":[
+                {"id":"a-unknown"},
+                {"id":"b-supported", "architecture":{"input_modalities":["text","image"]},
+                    "supported_parameters":["tools","structured_outputs"]},
+                {"id":"c-text", "architecture":{"input_modalities":["text"]},
+                    "supported_parameters":["response_format"]}
+            ]}),
+            1,
+        ) else {
+            panic!("expected complete")
+        };
+        assert_eq!(rows[0].capabilities, CatalogCapabilities::default());
+        assert_eq!(
+            rows[1].capabilities,
+            CatalogCapabilities {
+                vision: Support::Supported,
+                tools: Support::Supported,
+                structured_output: Support::Supported,
+                reasoning: Support::Unsupported,
+            }
+        );
+        assert_eq!(
+            rows[2].capabilities,
+            CatalogCapabilities {
+                vision: Support::Unsupported,
+                tools: Support::Unsupported,
+                structured_output: Support::Unsupported,
+                reasoning: Support::Unsupported,
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_capabilities_are_unknown_with_partial_diagnostics() {
+        let Fetch::Partial { data, errors } = parse_openai_catalog(
+            &json!({"data":[
+                {"id":"m", "architecture":{"input_modalities":["image",true]},
+                    "supported_parameters":"tools"}
+            ]}),
+            1,
+        ) else {
+            panic!("expected partial")
+        };
+        assert_eq!(data[0].capabilities, CatalogCapabilities::default());
+        assert_eq!(errors.len(), 2);
+    }
 
     #[test]
     fn normalizes_units_preserves_missing_and_explicit_zero() {

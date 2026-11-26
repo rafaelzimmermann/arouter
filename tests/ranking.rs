@@ -48,6 +48,41 @@ fn mapping_does_not_change_serving_and_preserves_unknown_prices() {
 }
 
 #[test]
+fn config_capability_knowledge_survives_offline_conversion() {
+    use arouter::ranking::schema::{OfferingCapabilities, ProviderOffering, Support};
+    for (declaration, vision, reasoning) in [
+        ("", Support::Unknown, Support::Unknown),
+        (
+            "capabilities = [\"vision\"]",
+            Support::Supported,
+            Support::Unsupported,
+        ),
+        (
+            "capabilities = [\"reasoning\"]",
+            Support::Unsupported,
+            Support::Supported,
+        ),
+    ] {
+        let cfg: Config = toml::from_str(&format!("{BASE}\n{declaration}\n{MAPPING}")).unwrap();
+        let offering = provider::from_config(&cfg).unwrap().remove(0);
+        let back: ProviderOffering =
+            serde_json::from_str(&serde_json::to_string(&offering).unwrap()).unwrap();
+        assert_eq!(
+            back.capabilities,
+            OfferingCapabilities {
+                vision,
+                reasoning,
+                tools: Support::Unknown,
+                structured_output: Support::Unknown,
+            }
+        );
+    }
+    let cfg: Config =
+        toml::from_str(&format!("{BASE}\ncapabilities = [\"typo\"]\n{MAPPING}")).unwrap();
+    assert!(provider::from_config(&cfg).is_err());
+}
+
+#[test]
 fn invalid_mappings_fail_before_records_are_created() {
     for mapping in [
         MAPPING.replace("p/model", "p/missing"),
@@ -80,6 +115,8 @@ fn persisted_offering_evidence_is_bound_to_the_evaluated_variant() {
             useful_completion_rate: Some(0.8),
             ..Measurements::default()
         },
+        coverage: None,
+        provenance: None,
         observed_at_unix: 42,
         confidence: Confidence::Low,
     };
@@ -153,6 +190,10 @@ async fn http_catalog_intake_preserves_partial_failures_and_redacts_errors() {
     assert!(rows[0].pricing.complete_for_paid());
     assert_eq!(rows[0].pricing.uncached_input_per_mtok, Some(2.0));
     assert_eq!(rows[0].pricing.output_per_mtok, Some(8.0));
+    use arouter::ranking::catalog::Support;
+    assert_eq!(rows[0].capabilities.vision, Support::Unsupported);
+    assert_eq!(rows[0].capabilities.tools, Support::Supported);
+    assert_eq!(rows[0].capabilities.structured_output, Support::Unsupported);
     let result = fetch_openai_catalog(
         client
             .get(format!("http://{address}/models"))
@@ -169,6 +210,8 @@ async fn http_catalog_intake_preserves_partial_failures_and_redacts_errors() {
     assert_eq!(data[1].pricing.uncached_input_per_mtok, Some(2.0));
     assert_eq!(data[1].pricing.output_per_mtok, Some(4.0));
     assert!(data[2].pricing.is_unknown());
+    assert_eq!(data[2].capabilities.vision, Support::Unknown);
+    assert_eq!(data[2].capabilities.tools, Support::Unknown);
     for path in ["denied", "invalid"] {
         let result = fetch_openai_catalog(
             client.get(format!("http://{address}/{path}?key=private-key")),
@@ -181,8 +224,89 @@ async fn http_catalog_intake_preserves_partial_failures_and_redacts_errors() {
         assert!(!message.contains("private"));
         assert!(!message.contains(&address.to_string()));
     }
+    use arouter::ranking::{openai::OpenAiCatalogAdapter, provider::ProviderAdapter};
+    let cfg: Config =
+        toml::from_str(&format!("{BASE}\nname = \"example/text-model\"\n{MAPPING}")).unwrap();
+    let mappings = provider::from_config(&cfg).unwrap();
+    let adapter = OpenAiCatalogAdapter::refresh(
+        client
+            .get(format!("http://{address}/standard"))
+            .bearer_auth("private-key"),
+        mappings.clone(),
+        456,
+    )
+    .await
+    .unwrap();
+    let Fetch::Complete(offerings) = adapter.discover_models().await else {
+        panic!("expected mapped offerings")
+    };
+    assert_eq!(offerings.len(), 1);
+    assert_eq!(offerings[0].variant, mappings[0].variant);
+    assert_eq!(offerings[0].pools, mappings[0].pools);
+    assert_eq!(offerings[0].pricing.observed_at_unix, Some(456));
+    assert_eq!(offerings[0].capabilities.tools, Support::Supported);
+    assert!(!serde_json::to_string(&offerings)
+        .unwrap()
+        .contains("private-key"));
+    assert_eq!(
+        adapter.fetch_pricing().await,
+        Fetch::Complete(vec![(offerings[0].id(), offerings[0].pricing.clone())])
+    );
+    assert_eq!(
+        adapter.fetch_capabilities().await,
+        Fetch::Complete(vec![(offerings[0].id(), offerings[0].capabilities.clone())])
+    );
+    let missing = OpenAiCatalogAdapter::refresh(
+        client.get(format!("http://{address}/models")),
+        mappings,
+        456,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        missing.discover_models().await,
+        Fetch::Partial { .. }
+    ));
+    assert!(matches!(
+        missing.fetch_pricing().await,
+        Fetch::Partial { .. }
+    ));
     server.abort();
     let _ = server.await;
+}
+
+#[test]
+fn imported_evidence_requires_traceable_complete_coverage_after_roundtrip() {
+    use arouter::ranking::schema::*;
+    let fixture = serde_json::json!({
+        "subject": {"Variant": "explicit-variant-key"}, "use_case": "coding",
+        "source": "reviewed-import", "source_kind": "imported-benchmark",
+        "recipe_version": "normalization-v1", "observed_at_unix": 42,
+        "confidence": "low", "measurements": {"quality": {"value": 80.0, "uncertainty": null}},
+        "coverage": {"evaluated": 2, "required": 2},
+        "provenance": {"source_revision": "release-1", "artifact_ref": "import-42",
+            "raw_results": [{"metric":"benchmark-score", "value":0.8, "unit":"fraction"}]}
+    });
+    let evidence: EvaluationEvidence = serde_json::from_value(fixture.clone()).unwrap();
+    evidence.validate().unwrap();
+    assert!(evidence.has_ranking_metadata());
+    let back: EvaluationEvidence =
+        serde_json::from_str(&serde_json::to_string(&evidence).unwrap()).unwrap();
+    assert_eq!(back, evidence);
+    assert!(back.has_ranking_metadata());
+    for field in ["coverage", "provenance"] {
+        let mut missing = fixture.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        let missing: EvaluationEvidence = serde_json::from_value(missing).unwrap();
+        missing.validate().unwrap();
+        assert!(!missing.has_ranking_metadata());
+    }
+    let mut partial = evidence.clone();
+    partial.coverage.as_mut().unwrap().evaluated = 1;
+    assert!(!partial.has_ranking_metadata());
+    let mut no_raw = evidence;
+    no_raw.provenance.as_mut().unwrap().raw_results.clear();
+    assert!(!no_raw.has_ranking_metadata());
 }
 
 #[test]

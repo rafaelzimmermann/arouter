@@ -304,7 +304,12 @@ Initial step-1 contracts are implemented in `src/ranking/`:
   OpenRouter-style per-token USD normalization, including cached-input rates.
   Invalid rates and unsupported pricing extensions remain unknown with partial
   diagnostics; duplicate model identities are quarantined. No canonical identity
-  is inferred from catalog names.
+  is inferred from catalog names. Catalog capability declarations distinguish
+  supported, unsupported, and unknown vision/tool/schema-output support;
+  `response_format` alone does not imply schema adherence. Malformed declarations
+  produce partial diagnostics and unknown support. Standard auxiliary pricing
+  fields are accepted only when explicitly zero; unsupported nonzero charges
+  remain unknown pricing.
 
 Serving behavior remains unchanged. Optional `[[ranking.models]]` mappings in
 `src/config.rs` now supply explicit canonical identity, opaque account references,
@@ -329,9 +334,32 @@ Unit tests cover identity, pricing, evidence validation, and discovery bridging.
 invalid mapping rejection, and legacy registry selection compatibility. Existing
 `tests/e2e.rs` remains the serving regression suite.
 
-Step 1 is not complete: richer capability knowledge, pricing tiers, evidence
-provenance/coverage, concrete provider adapters, and reuse of quota integrations
-remain outstanding.
+Tri-state capability knowledge now flows through offering records and provider
+contracts, including JSON serialization. Empty legacy capability declarations
+stay unknown; explicit legacy lists are authoritative for vision/reasoning only,
+not tools or structured output. Unknown legacy tokens fail offline conversion
+without changing serving validation. Unit and config integration tests cover
+these distinctions.
+
+Evidence now carries optional recipe coverage counts, source revision, artifact
+reference, and raw numeric measurements with original units. Structural validation
+rejects impossible coverage and invalid/duplicate raw measurements. A conservative
+metadata gate requires full recipe coverage and provenance; imported evidence
+also requires raw results. Missing metadata remains unknown, not a zero score.
+This gate is necessary but not sufficient for ranking: recipe compatibility,
+identity, freshness, and confidence checks remain separate. Unit and JSON
+integration tests cover missing metadata, partial coverage, invalid inputs, and
+round-trip preservation.
+
+`src/ranking/openai.rs` now implements the provider contract using one immutable
+HTTP catalog snapshot per refresh. It joins only explicitly mapped upstream IDs
+for one provider/account, preserves identity/access metadata and manual price
+quotes, and fills unknown capabilities from catalog declarations. Missing rows
+are partial failures, not confirmed removals. Unit and local HTTP integration
+tests cover mappings, overrides, missing rows, and consistent projections.
+
+Step 1 is not complete: pricing tiers, additional provider adapters, and reuse of
+quota integrations remain outstanding.
 The legacy discovery bridge still consumes existing normalized prices; the new
 catalog intake independently validates raw provider rates. Unit fixtures cover
 units, unknown and zero prices, malformed rates, unsupported tiers, malformed

@@ -2,9 +2,8 @@
 //! Not connected to serving: failures and unsupported operations remain
 //! explicit rather than looking like an empty, authoritative catalog.
 
-use super::schema::{ModelVariant, Pricing, ProviderOffering};
+use super::schema::{ModelVariant, OfferingCapabilities, Pricing, ProviderOffering};
 use crate::{
-    capabilities::Capabilities,
     config::{Pool, WireKind},
     discover::Discovered,
 };
@@ -23,7 +22,7 @@ pub enum Fetch<T> {
 pub trait ProviderAdapter: Send + Sync {
     fn discover_models(&self) -> BoxFuture<'_, Fetch<Vec<ProviderOffering>>>;
     fn fetch_pricing(&self) -> BoxFuture<'_, Fetch<Vec<(String, Pricing)>>>;
-    fn fetch_capabilities(&self) -> BoxFuture<'_, Fetch<Vec<(String, Capabilities)>>>;
+    fn fetch_capabilities(&self) -> BoxFuture<'_, Fetch<Vec<(String, OfferingCapabilities)>>>;
 }
 
 /// Explicit bridge for legacy discoveries. The caller must resolve canonical
@@ -37,7 +36,7 @@ pub fn from_discovered(
     provider: String,
     account_ref: String,
     wire: WireKind,
-    capabilities: Capabilities,
+    capabilities: OfferingCapabilities,
     observed_at_unix: u64,
 ) -> Result<ProviderOffering, String> {
     let pools = discovered
@@ -103,7 +102,7 @@ pub fn from_config(cfg: &crate::config::Config) -> Result<Vec<ProviderOffering>,
                 wire: model.wire_kind(),
                 pricing,
                 // Only explicit declarations; no name heuristic in ranking metadata.
-                capabilities: Capabilities::parse(&model.capabilities),
+                capabilities: OfferingCapabilities::from_legacy(&model.capabilities)?,
                 pools: model
                     .pool
                     .iter()
@@ -139,7 +138,7 @@ mod tests {
                 "p".into(),
                 "account-1".into(),
                 WireKind::OpenAi,
-                Capabilities::NONE,
+                OfferingCapabilities::default(),
                 42,
             )
         };

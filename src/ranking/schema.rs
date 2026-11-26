@@ -20,7 +20,6 @@
 //! Unknown pricing is explicit — a paid candidate with unknown prices is
 //! ineligible, never silently free (plan §Cost and selection).
 
-use crate::capabilities::Capabilities;
 use crate::config::{Pool, WireKind};
 use serde::{Deserialize, Serialize};
 
@@ -366,6 +365,51 @@ impl Pricing {
 
 // ───────────────────────── provider offering ─────────────────────────
 
+/// Provider declarations only, never name-based inference or quality scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Support {
+    Supported,
+    Unsupported,
+    #[default]
+    Unknown,
+}
+
+/// Unknown is distinct from an explicit negative declaration. Missing fields
+/// deserialize as unknown; misspelled fields are rejected rather than ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OfferingCapabilities {
+    pub vision: Support,
+    pub reasoning: Support,
+    pub tools: Support,
+    pub structured_output: Support,
+}
+
+impl OfferingCapabilities {
+    /// Legacy config only defines vision and reasoning. A nonempty list is
+    /// authoritative for those flags, but says nothing about tools or schemas.
+    /// Unknown legacy tokens fail closed in offline metadata conversion.
+    pub fn from_legacy(tokens: &[String]) -> Result<Self, String> {
+        if tokens.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut result = Self {
+            vision: Support::Unsupported,
+            reasoning: Support::Unsupported,
+            ..Self::default()
+        };
+        for token in tokens {
+            match token.trim().to_ascii_lowercase().as_str() {
+                "vision" => result.vision = Support::Supported,
+                "reasoning" => result.reasoning = Support::Supported,
+                _ => return Err("ranking: unknown legacy capability declaration".into()),
+            }
+        }
+        Ok(result)
+    }
+}
+
 /// One buyable route to a variant (plan §Provider and evidence
 /// abstraction): a provider, through one endpoint/account, under one
 /// upstream id. Offering-specific refusals, latency, reliability, and
@@ -393,7 +437,7 @@ pub struct ProviderOffering {
     /// vision *quality* is an evaluation result, never a flag (plan
     /// §Classification). The same distinction applies to tool use and
     /// structured output.
-    pub capabilities: Capabilities,
+    pub capabilities: OfferingCapabilities,
     /// Pools the offering may serve (existing pool policy).
     pub pools: Vec<Pool>,
     /// Profile visibility; empty = visible in all profiles.
@@ -520,6 +564,34 @@ pub struct Measurements {
     pub operational_failures: usize,
 }
 
+/// Coverage under the versioned recipe. Counts describe required task/benchmark
+/// units, not successful answers; failed answers still count as evaluated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceCoverage {
+    pub evaluated: u64,
+    pub required: u64,
+}
+
+/// Traceability without raw prompts or credentials. References are operator-owned
+/// artifact identifiers, not authenticated URLs. Raw results preserve original
+/// numeric benchmark measurements and units, not a claimed task probability.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceProvenance {
+    pub source_revision: String,
+    pub artifact_ref: String,
+    pub raw_results: Vec<RawMeasurement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawMeasurement {
+    pub metric: String,
+    pub value: f64,
+    pub unit: String,
+}
+
 /// One measurement record: a subject's measured behavior in one use case,
 /// under one versioned recipe, from one source, at one time (plan
 /// §Provider and evidence abstraction). Evidence is immutable once
@@ -540,6 +612,11 @@ pub struct EvaluationEvidence {
     pub recipe_version: String,
     /// The measurements themselves.
     pub measurements: Measurements,
+    /// Missing metadata remains unknown; it cannot establish ranking eligibility.
+    #[serde(default)]
+    pub coverage: Option<EvidenceCoverage>,
+    #[serde(default)]
+    pub provenance: Option<EvidenceProvenance>,
     /// When the evidence was produced (unix seconds) — freshness input
     /// for the weekly refresh.
     pub observed_at_unix: u64,
@@ -550,6 +627,25 @@ pub struct EvaluationEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capability_knowledge_roundtrips_without_inventing_support() {
+        let unknown: OfferingCapabilities = serde_json::from_str("{}").unwrap();
+        assert_eq!(unknown, OfferingCapabilities::default());
+        let declared = OfferingCapabilities::from_legacy(&["vision".into()]).unwrap();
+        assert_eq!(declared.vision, Support::Supported);
+        assert_eq!(declared.reasoning, Support::Unsupported);
+        assert_eq!(declared.tools, Support::Unknown);
+        assert_eq!(declared.structured_output, Support::Unknown);
+        let json = serde_json::to_string(&declared).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OfferingCapabilities>(&json).unwrap(),
+            declared
+        );
+        assert!(OfferingCapabilities::from_legacy(&["visoin".into()]).is_err());
+        assert!(serde_json::from_str::<OfferingCapabilities>(r#"{"visoin":"supported"}"#).is_err());
+        assert!(serde_json::from_str::<OfferingCapabilities>("0").is_err());
+    }
 
     #[test]
     fn use_case_roundtrip_and_alias() {
@@ -727,7 +823,7 @@ mod tests {
             upstream_id: "glm-5.3".into(),
             wire: WireKind::OpenAi,
             pricing: Pricing::from_costs(0.2, 0.6),
-            capabilities: Capabilities::NONE,
+            capabilities: OfferingCapabilities::default(),
             pools: vec![Pool::Quota],
             profiles: vec![],
         };
@@ -767,6 +863,8 @@ mod tests {
                 useful_completion_rate: Some(0.9),
                 operational_failures: 1,
             },
+            coverage: None,
+            provenance: None,
             observed_at_unix: 1760000000,
             confidence: Confidence::High,
         };
@@ -786,6 +884,8 @@ mod tests {
                 source_kind: EvidenceSourceKind::ImportedBenchmark,
                 recipe_version: "v1".into(),
                 measurements: Measurements::default(),
+                coverage: None,
+                provenance: None,
                 observed_at_unix: 1,
                 confidence: Confidence::Low,
             })

@@ -65,6 +65,33 @@ impl EvaluationEvidence {
         {
             return Err("evidence: subject, source and recipe must not be blank".into());
         }
+        if let Some(coverage) = &self.coverage {
+            if coverage.required == 0 || coverage.evaluated > coverage.required {
+                return Err(
+                    "evidence: coverage requires a positive denominator and evaluated <= required"
+                        .into(),
+                );
+            }
+        }
+        if let Some(provenance) = &self.provenance {
+            if provenance.source_revision.trim().is_empty()
+                || provenance.artifact_ref.trim().is_empty()
+            {
+                return Err(
+                    "evidence: provenance requires source revision and artifact reference".into(),
+                );
+            }
+            let mut metrics = std::collections::BTreeSet::new();
+            for raw in &provenance.raw_results {
+                if raw.metric.trim().is_empty()
+                    || raw.unit.trim().is_empty()
+                    || !raw.value.is_finite()
+                    || !metrics.insert((&raw.metric, &raw.unit))
+                {
+                    return Err("evidence: raw measurements require unique metric/unit pairs and finite values".into());
+                }
+            }
+        }
         let m = &self.measurements;
         if let Some(score) = m.quality {
             if !score.value.is_finite()
@@ -96,6 +123,22 @@ impl EvaluationEvidence {
         }
         Ok(())
     }
+
+    /// Necessary metadata gate, not a complete eligibility decision. Identity,
+    /// recipe compatibility, freshness and statistical confidence still apply.
+    /// Require full common recipe coverage until partial-coverage policy exists.
+    pub fn has_ranking_metadata(&self) -> bool {
+        self.validate().is_ok()
+            && self.measurements.quality.is_some()
+            && self
+                .coverage
+                .as_ref()
+                .is_some_and(|c| c.required > 0 && c.evaluated == c.required)
+            && self.provenance.as_ref().is_some_and(|p| {
+                self.source_kind != super::schema::EvidenceSourceKind::ImportedBenchmark
+                    || !p.raw_results.is_empty()
+            })
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +155,8 @@ mod tests {
             source: "controlled".into(),
             source_kind: EvidenceSourceKind::LocalEvaluation,
             recipe_version: "v1".into(),
+            coverage: None,
+            provenance: None,
             observed_at_unix: 42,
             confidence: Confidence::Low,
             measurements: Measurements {
@@ -152,6 +197,47 @@ mod tests {
         assert!(e.validate().is_ok());
         e.measurements = Measurements::default();
         assert!(e.validate().is_ok(), "unknown is valid, not a zero score");
+    }
+
+    #[test]
+    fn provenance_and_coverage_validation() {
+        let mut e = evidence();
+        assert!(!e.has_ranking_metadata());
+        for (evaluated, required) in [(0, 0), (3, 2)] {
+            e.coverage = Some(EvidenceCoverage {
+                evaluated,
+                required,
+            });
+            assert!(e.validate().is_err());
+        }
+        e.coverage = Some(EvidenceCoverage {
+            evaluated: 2,
+            required: 2,
+        });
+        e.provenance = Some(EvidenceProvenance {
+            source_revision: "r1".into(),
+            artifact_ref: "artifact-1".into(),
+            raw_results: vec![],
+        });
+        assert!(e.has_ranking_metadata());
+        for value in [f64::NAN, f64::INFINITY] {
+            e.provenance.as_mut().unwrap().raw_results = vec![RawMeasurement {
+                metric: "score".into(),
+                unit: "points".into(),
+                value,
+            }];
+            assert!(e.validate().is_err());
+        }
+        let raw = RawMeasurement {
+            metric: "score".into(),
+            unit: "points".into(),
+            value: 12.0,
+        };
+        e.provenance.as_mut().unwrap().raw_results = vec![raw.clone(), raw];
+        assert!(e.validate().is_err());
+        e.provenance.as_mut().unwrap().raw_results.clear();
+        e.provenance.as_mut().unwrap().source_revision.clear();
+        assert!(e.validate().is_err());
     }
 
     #[test]
