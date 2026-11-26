@@ -48,6 +48,7 @@ pub mod state {
     pub mod localeng;
     pub mod quota;
     pub mod quotaeng;
+    pub mod ranking_quota;
 }
 
 /// Budget and spend accounting: admission holds, usage log, API tokens.

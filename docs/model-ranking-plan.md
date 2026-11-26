@@ -358,8 +358,18 @@ quotes, and fills unknown capabilities from catalog declarations. Missing rows
 are partial failures, not confirmed removals. Unit and local HTTP integration
 tests cover mappings, overrides, missing rows, and consistent projections.
 
-Step 1 is not complete: pricing tiers, additional provider adapters, and reuse of
-quota integrations remain outstanding.
+The provider contract now has optional `fetch_quota()` (unsupported by default).
+`src/state/ranking_quota.rs` supplies an opt-in single-account wrapper reusing
+existing native quota fetchers without mutating serving state. Observations carry
+account identity and timestamps; unknown data, stale observations, unsupported
+operations, and fetch failures remain distinct. Native diagnostics are sanitized.
+Unit tests cover freshness/invalid usage, and HTTP integration tests exercise
+OpenRouter quota normalization, account binding, and rate-limit failures.
+Absolute balance amounts are not converted into quota percentages or model prices.
+
+Step 1 still excludes tiered pricing and additional catalog adapters. These remain
+explicitly unsupported; manual/header quota snapshot bridges are not implemented.
+The initial contracts can support step 2 offline ranking with this limited scope.
 The legacy discovery bridge still consumes existing normalized prices; the new
 catalog intake independently validates raw provider rates. Unit fixtures cover
 units, unknown and zero prices, malformed rates, unsupported tiers, malformed

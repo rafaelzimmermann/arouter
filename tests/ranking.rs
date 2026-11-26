@@ -175,6 +175,21 @@ async fn http_catalog_intake_preserves_partial_failures_and_redacts_errors() {
                 )
             }),
         )
+        .route(
+            "/auth/key",
+            get(|| async {
+                Json(serde_json::json!({"data":{"limit":100.0,"limit_remaining":75.0}}))
+            }),
+        )
+        .route(
+            "/failure/auth/key",
+            get(|| async {
+                (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    "private quota error",
+                )
+            }),
+        )
         .route("/invalid", get(|| async { "private invalid JSON" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -271,6 +286,57 @@ async fn http_catalog_intake_preserves_partial_failures_and_redacts_errors() {
         missing.fetch_pricing().await,
         Fetch::Partial { .. }
     ));
+    assert!(matches!(adapter.fetch_quota().await, Fetch::Unsupported));
+    use arouter::{
+        quotaeng::NativeKind, ranking::provider::QuotaKnowledge,
+        state::ranking_quota::NativeQuotaAdapter,
+    };
+    let quota = NativeQuotaAdapter::new(
+        adapter,
+        "p".into(),
+        "account-1".into(),
+        NativeKind::OpenRouter,
+        format!("http://{address}"),
+        "private-key".into(),
+        client.clone(),
+    )
+    .await
+    .unwrap();
+    let Fetch::Complete(result) = quota.fetch_quota().await else {
+        panic!("expected quota")
+    };
+    assert_eq!(result.account, "account-1");
+    assert_eq!(result.provider, "p");
+    let QuotaKnowledge::Observed { windows, .. } = result.knowledge else {
+        panic!("expected observation")
+    };
+    assert_eq!(windows[0].used_percent, 25.0);
+    let quota = NativeQuotaAdapter::new(
+        quota,
+        "p".into(),
+        "account-1".into(),
+        NativeKind::OpenRouter,
+        format!("http://{address}/failure"),
+        "private-key".into(),
+        client.clone(),
+    )
+    .await
+    .unwrap();
+    let Fetch::Failed { message } = quota.fetch_quota().await else {
+        panic!("expected failure")
+    };
+    assert_eq!(message, "quota HTTP status 429");
+    assert!(NativeQuotaAdapter::new(
+        quota,
+        "p".into(),
+        "other-account".into(),
+        NativeKind::OpenRouter,
+        format!("http://{address}"),
+        "private-key".into(),
+        client.clone()
+    )
+    .await
+    .is_err());
     server.abort();
     let _ = server.await;
 }

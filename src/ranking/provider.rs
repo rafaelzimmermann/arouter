@@ -17,9 +17,51 @@ pub enum Fetch<T> {
     Failed { message: String },
 }
 
+/// Account-scoped quota observation, separate from monetary prices.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuotaKnowledge {
+    Unknown,
+    Observed {
+        observed_at_unix: u64,
+        windows: Vec<QuotaUsage>,
+        balance_available: Option<bool>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaUsage {
+    pub label: String,
+    pub used_percent: f64,
+    pub reset_unix: Option<u64>,
+}
+
+impl QuotaKnowledge {
+    /// Future timestamps cannot establish freshness either.
+    pub fn is_fresh(&self, now: u64, max_age_secs: u64) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::Observed {
+                observed_at_unix, ..
+            } => now
+                .checked_sub(*observed_at_unix)
+                .is_some_and(|age| age <= max_age_secs),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountQuota {
+    pub provider: String,
+    pub account: String,
+    pub knowledge: QuotaKnowledge,
+}
+
 /// Adapter implementations own their HTTP client and private credentials.
 /// Error messages must be sanitized before being persisted or logged.
 pub trait ProviderAdapter: Send + Sync {
+    fn fetch_quota(&self) -> BoxFuture<'_, Fetch<AccountQuota>> {
+        Box::pin(async { Fetch::Unsupported })
+    }
     fn discover_models(&self) -> BoxFuture<'_, Fetch<Vec<ProviderOffering>>>;
     fn fetch_pricing(&self) -> BoxFuture<'_, Fetch<Vec<(String, Pricing)>>>;
     fn fetch_capabilities(&self) -> BoxFuture<'_, Fetch<Vec<(String, OfferingCapabilities)>>>;
