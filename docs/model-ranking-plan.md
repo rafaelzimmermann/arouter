@@ -457,6 +457,18 @@ a config-mapped offering, round-trip it through JSON, and prove selection still
 refuses the security use case even with complete, metadata-gated evidence —
 threshold calibration and uncertainty methodology precede any enablement.
 
+Step 4 has started with task-route scope semantics: `tokens::Scopes` gained
+optional `use_cases` and `policies` allow-lists (backward-compatible with
+existing `tokens.toml`). `Scopes::validate` rejects unknown or blank tokens and
+the unselectable `fast` policy; `Scopes::task_route_permitted` narrows route
+selection like every other scope field, while legacy `pools`/`grades` scopes
+keep intersecting the candidate set itself — a task alias can never broaden
+grade- or pool-restricted access. `TokenStore::create` re-validates behind the
+web admin layer. Unit tests cover narrowing, alias resolution, legacy
+deserialization, and rejection; an e2e test covers web creation validation,
+scope round-trip, and that task-route ids still fail closed (400 unknown grade)
+until runtime routing lands.
+
 ## Validation and acceptance
 
 - Identical normalized inputs and scoring versions produce identical rankings.

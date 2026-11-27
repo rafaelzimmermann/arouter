@@ -752,6 +752,10 @@ struct CreateTokenBody {
     #[serde(default)]
     grades: Option<Vec<String>>,
     #[serde(default)]
+    use_cases: Option<Vec<String>>,
+    #[serde(default)]
+    policies: Option<Vec<String>>,
+    #[serde(default)]
     daily_budget_usd: Option<f64>,
 }
 
@@ -819,8 +823,15 @@ pub async fn api_tokens_create(
         groups: parsed.groups,
         pools: parsed.pools,
         grades: parsed.grades,
+        use_cases: parsed.use_cases,
+        policies: parsed.policies,
         daily_budget_usd: parsed.daily_budget_usd,
     };
+    // use-case/policy tokens are runtime-independent; the same validation
+    // runs again in TokenStore::create (defense in depth)
+    if let Err(e) = scopes.validate() {
+        return bad_request(e);
+    }
     let created_by = "admin-session";
     match st.tokens.create(&parsed.name, scopes, created_by) {
         Ok((listed, plaintext)) => (

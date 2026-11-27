@@ -4347,3 +4347,75 @@ async fn token_scope_validation_and_budget_headers() {
     let body = body_string(resp).await;
     assert!(body.contains("\"layer\":\"token\""), "{body}");
 }
+
+#[tokio::test]
+async fn token_use_case_and_policy_scopes() {
+    let up = good_json().await;
+    let mut cfg = Config::default();
+    cfg.models = vec![model("or/paid", "A", &["ondemand"], &up, 1.0, (10.0, 20.0))];
+    cfg.web.enabled = true;
+    let t = test_app(cfg);
+    let h = admin_headers(&t);
+
+    // invalid combinations are rejected at creation (plan §Runtime integration)
+    for bad in [
+        serde_json::json!({"name": "x1", "use_cases": ["telepathy"]}),
+        serde_json::json!({"name": "x2", "use_cases": [""]}),
+        serde_json::json!({"name": "x3", "policies": ["expensive"]}),
+        serde_json::json!({"name": "x4", "policies": ["fast"]}),
+    ] {
+        let resp = post_json(&t.app, "/api/tokens", &h, bad).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{}",
+            body_string(resp).await
+        );
+    }
+
+    // valid scopes mint, and the list round-trips them
+    let resp = post_json(
+        &t.app,
+        "/api/tokens",
+        &h,
+        serde_json::json!({
+            "name": "sec-ops",
+            "use_cases": ["security-investigation", "hard-tasks"],
+            "policies": ["balanced", "best"],
+            "pools": ["ondemand"],
+            "grades": ["A"]
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "{}",
+        body_string(resp).await
+    );
+    let created: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let tok = created["token"].as_str().unwrap().to_string();
+    let listed = web_get(&t.app, "/api/tokens", admin_headers(&t)).await;
+    let listed: serde_json::Value = serde_json::from_str(&body_string(listed).await).unwrap();
+    let entry = &listed["tokens"][0];
+    assert_eq!(entry["scopes"]["use_cases"][0], "security-investigation");
+    assert_eq!(
+        entry["scopes"]["policies"],
+        serde_json::json!(["balanced", "best"])
+    );
+
+    // task routes are not routable yet (step 4 runtime pending): the id
+    // falls through to the grade parser. It must fail without serving —
+    // a use-case-scoped token gains nothing by asking for a task alias.
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-security-investigation-balanced",
+        false,
+        bearer(&tok),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(resp).await;
+    assert!(body.contains("unknown_grade"), "{body}");
+}

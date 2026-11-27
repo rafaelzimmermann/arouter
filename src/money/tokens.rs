@@ -42,6 +42,15 @@ pub struct Scopes {
     pub pools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grades: Option<Vec<String>>,
+    /// Optional task-route narrowing (plan §Runtime integration): allowed
+    /// use-case tokens (canonical names plus the `hard-tasks` alias).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_cases: Option<Vec<String>>,
+    /// Allowed selection-policy tokens. `fast` is rejected: it is not
+    /// selectable until latency telemetry exists, so a scope allowing it
+    /// would promise routing that cannot happen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policies: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_budget_usd: Option<f64>,
 }
@@ -51,7 +60,76 @@ impl Scopes {
         self.groups.is_none()
             && self.pools.is_none()
             && self.grades.is_none()
+            && self.use_cases.is_none()
+            && self.policies.is_none()
             && self.daily_budget_usd.is_none()
+    }
+
+    /// Validate scope tokens (plan: reject invalid combinations at
+    /// validation time). Legacy fields are checked against the live
+    /// runtime by the caller; use-case/policy tokens are checked here.
+    pub fn validate(&self) -> Result<(), String> {
+        use crate::ranking::schema::{SelectionPolicy, UseCase};
+        if let Some(use_cases) = &self.use_cases {
+            for u in use_cases {
+                if UseCase::parse(u).is_none() {
+                    return Err(format!(
+                        "unknown use case {u:?} (valid: {:?})",
+                        UseCase::ALL.map(|x| x.as_str())
+                    ));
+                }
+            }
+        }
+        if let Some(policies) = &self.policies {
+            for p in policies {
+                match SelectionPolicy::parse(p) {
+                    Some(SelectionPolicy::Fast) => {
+                        return Err(
+                            "policy \"fast\" is not selectable until latency telemetry exists"
+                                .into(),
+                        )
+                    }
+                    Some(_) => {}
+                    None => {
+                        return Err(format!(
+                            "unknown policy {p:?} (valid: cheap | balanced | best)"
+                        ))
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a parsed task route may be selected by this token. These
+    /// allow-lists narrow exactly like the legacy fields; absent = not
+    /// restricted on that dimension. Legacy pools/grades scopes keep
+    /// applying to the candidate set itself — they intersect whatever
+    /// models the route's policy would pick, so a task alias can never
+    /// broaden grade- or pool-restricted access (plan §Runtime
+    /// integration: intersect, never union).
+    pub fn task_route_permitted(
+        &self,
+        route: &crate::ranking::schema::TaskRoute,
+    ) -> Result<(), &'static str> {
+        use crate::ranking::schema::{SelectionPolicy, UseCase};
+        if let Some(use_cases) = &self.use_cases {
+            if !use_cases
+                .iter()
+                .any(|u| UseCase::parse(u) == Some(route.use_case))
+            {
+                return Err("token is not scoped to this use case");
+            }
+        }
+        if let Some(policies) = &self.policies {
+            if !policies
+                .iter()
+                .any(|p| SelectionPolicy::parse(p) == Some(route.policy))
+            {
+                return Err("token is not scoped to this policy");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -395,6 +473,10 @@ impl TokenStore {
         created_by: &str,
     ) -> Result<(Listed, String), NameError> {
         validate_name(name)?;
+        // defense in depth behind the web admin validation: a scope with
+        // unparsable use-case/policy tokens can never mint (it would
+        // silently match nothing, or promise unselectable routing)
+        scopes.validate().map_err(NameError)?;
         {
             let inner = self.inner.read().unwrap();
             if inner.records.values().any(|r| r.name == name) {
@@ -607,6 +689,71 @@ fn validate_name(name: &str) -> Result<(), NameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ranking::schema::TaskRoute;
+
+    #[test]
+    fn task_route_scopes_narrow_without_broadening_legacy_scopes() {
+        let scopes = Scopes {
+            use_cases: Some(vec!["coding".into(), "hard-tasks".into()]),
+            policies: Some(vec!["best".into(), "balanced".into()]),
+            ..Scopes::default()
+        };
+        scopes.validate().unwrap();
+        // allowed: coding/best, reasoning (via hard-tasks alias)/best
+        assert!(scopes
+            .task_route_permitted(&TaskRoute::parse("arouter-coding-best").unwrap())
+            .is_ok());
+        assert!(scopes
+            .task_route_permitted(&TaskRoute::parse("arouter-reasoning-balanced").unwrap())
+            .is_ok());
+        // wrong use case or wrong policy
+        assert!(scopes
+            .task_route_permitted(&TaskRoute::parse("arouter-vision-best").unwrap())
+            .is_err());
+        assert!(scopes
+            .task_route_permitted(&TaskRoute::parse("arouter-coding-cheap").unwrap())
+            .is_err());
+        // unrestricted token: routes not narrowed by these fields
+        assert!(Scopes::default()
+            .task_route_permitted(&TaskRoute::parse("arouter-vision-cheap").unwrap())
+            .is_ok());
+    }
+
+    #[test]
+    fn scope_validation_rejects_unknown_unselectable_and_blank_tokens() {
+        for bad in [
+            Scopes {
+                use_cases: Some(vec!["telepathy".into()]),
+                ..Scopes::default()
+            },
+            Scopes {
+                use_cases: Some(vec!["".into()]),
+                ..Scopes::default()
+            },
+            Scopes {
+                policies: Some(vec!["fast".into()]),
+                ..Scopes::default()
+            },
+            Scopes {
+                policies: Some(vec!["expensive".into()]),
+                ..Scopes::default()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+            let store = TokenStore::open(tmpdir().to_str().unwrap()).unwrap();
+            assert!(store.create("nope", bad, "test").is_err());
+        }
+        // legacy scopes (no new fields) stay valid and deserialize from
+        // the pre-task-route tokens.toml shape
+        let legacy: Scopes = serde_json::from_str(r#"{"pools":["quota"],"grades":["A"]}"#).unwrap();
+        assert!(legacy.validate().is_ok());
+        assert!(legacy.use_cases.is_none() && legacy.policies.is_none());
+        assert!(!legacy.unrestricted());
+        assert!(legacy
+            .task_route_permitted(&TaskRoute::parse("arouter-coding-best").unwrap())
+            .is_ok());
+        assert!(Scopes::default().unrestricted());
+    }
 
     fn tmpdir() -> PathBuf {
         let d = std::env::temp_dir().join(format!("arouter-tokens-{}", random_hex(6)));
@@ -633,6 +780,8 @@ mod tests {
             groups: Some(vec!["arouter-subscription*".into()]),
             pools: Some(vec!["quota".into(), "local".into()]),
             grades: None,
+            use_cases: None,
+            policies: None,
             daily_budget_usd: Some(2.0),
         };
         let (listed, plaintext) = store.create("pi", scopes.clone(), "admin").unwrap();
