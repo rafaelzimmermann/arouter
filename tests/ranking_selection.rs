@@ -265,6 +265,26 @@ fn fast_policy_ranks_on_measured_latency_and_excludes_unmeasured() {
     assert_eq!(excluded.len(), 1);
     assert_eq!(excluded[0].1, "latency not measured");
 
+    // Latency cannot transfer between offerings via a shared variant.
+    // The metadata gate rejects it even when variant identity matches.
+    let mut shared = evidence.clone();
+    shared[2].subject = EvidenceSubject::Variant(offerings[2].variant_key());
+    let rejected = run(&shared, &rules);
+    assert!(rejected
+        .exclusions
+        .iter()
+        .any(|(id, reason)| *id == offerings[2].id()
+            && reason == "invalid or incomplete evidence metadata"));
+    assert_eq!(rejected.candidates[0].offering_id, offerings[1].id());
+    for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+        let mut bad = evidence.clone();
+        bad[2].measurements.latency_ms = Some(invalid);
+        assert!(run(&bad, &rules)
+            .candidates
+            .iter()
+            .all(|c| c.offering_id != offerings[2].id()));
+    }
+
     // below quality floor: still excluded under fast — the floor gates
     let mut weak = evidence.clone();
     weak[2].measurements.quality = Some(Score {

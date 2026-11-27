@@ -93,6 +93,16 @@ impl EvaluationEvidence {
             }
         }
         let m = &self.measurements;
+        if let Some(latency) = m.latency_ms {
+            if !latency.is_finite() || latency < 0.0 || m.samples == 0 {
+                return Err(
+                    "evidence: latency requires samples and a finite nonnegative value".into(),
+                );
+            }
+            if !matches!(self.subject, EvidenceSubject::Offering { .. }) {
+                return Err("evidence: latency must attach to an offering".into());
+            }
+        }
         if let Some(score) = m.quality {
             if !score.value.is_finite()
                 || !(0.0..=100.0).contains(&score.value)
@@ -197,6 +207,30 @@ mod tests {
         assert!(e.validate().is_ok());
         e.measurements = Measurements::default();
         assert!(e.validate().is_ok(), "unknown is valid, not a zero score");
+    }
+
+    #[test]
+    fn latency_requires_offering_identity_samples_and_valid_values() {
+        let mut e = evidence();
+        e.measurements = Measurements {
+            samples: 10,
+            latency_ms: Some(125.0),
+            ..Default::default()
+        };
+        assert!(e.validate().is_ok());
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            e.measurements.latency_ms = Some(invalid);
+            assert!(e.validate().is_err());
+        }
+        e.measurements.latency_ms = Some(0.0);
+        assert!(e.validate().is_ok());
+        e.measurements.samples = 0;
+        assert!(e.validate().is_err());
+        e.measurements.samples = 10;
+        e.subject = EvidenceSubject::Variant(ModelVariant::plain("model").key());
+        assert!(e.validate().is_err());
+        e.measurements.latency_ms = None;
+        assert!(e.validate().is_ok(), "unmeasured latency remains explicit");
     }
 
     #[test]
