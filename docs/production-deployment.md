@@ -70,7 +70,17 @@ policy while updating the image.
 - Mounts: `./arouter.toml` → `/etc/arouter/arouter.toml` (read-only), named
   volume `arouter-state` → `/var/lib/arouter`, `env_file: arouter.env`.
 - Port mapping: `127.0.0.1:3929:3929`; nginx on `:80` proxies to `arouter:3929`.
+  Keep this mapping published: the monitoring stack's Prometheus (host
+  networking in `~/srv/monitoring`) scrapes `127.0.0.1:3929`.
 - In-container health check: `curl -sf http://localhost:3929/status.json`.
+- Monitoring split (2026-11-27): the production Compose project no longer
+  includes the `prometheus`/`grafana` services. They moved to the sibling
+  `monitoring` repo as its own Compose project (`~/srv/monitoring`, deployed
+  by its `scripts/production.sh`), taking the `arouter_prom-data` and
+  `arouter_grafana-data` volumes with it. The `grafana`/`prometheus` nginx
+  vhosts now return 410; Grafana is loopback-only (SSH tunnel). Backups of
+  the pre-split Compose file, nginx conf, and both volumes are in
+  `~/srv/backups/monitoring-split-20261127-*/`.
 
 The push of `f75a8c7` to `origin/main` completed and its GitHub CI workflow
 passed. That confirms the source state; it does not mean the Docker deployment
