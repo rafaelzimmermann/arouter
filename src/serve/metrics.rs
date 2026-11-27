@@ -32,6 +32,9 @@ const H_TTFB: &str = "Stream time-to-first-byte.";
 pub const H_BUILD_INFO: &str = "Build information.";
 pub const H_UPTIME: &str = "Seconds since daemon start.";
 pub const H_MODELS: &str = "Models visible per profile/pool/grade.";
+pub const N_TASK_ROUTES: &str = "arouter_task_routes";
+pub const H_TASK_ROUTES: &str =
+    "Activated task-route candidates (use_case, policy, pool labels); 0 when ranking.task_routes is disabled or activation failed.";
 pub const H_QUOTA_WINDOW: &str = "Quota window utilization percent from aitop snapshots.";
 pub const H_QUOTA_STALE: &str =
     "1 when the provider's quota numbers are the last good ones, not live.";

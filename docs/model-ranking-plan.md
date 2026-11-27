@@ -508,8 +508,11 @@ rather than leak), and stacked pool/caller budget caps deny with 402 before
 dispatch. Step 4's runtime scope is complete; shadow operation (step 5) and
 automatic weekly activation (step 6) remain.
 
-Open step-4 follow-ups: task-route entries in `/status.json` and metrics
-counters.
+Step-4 follow-ups are closed: `/status.json` now carries a `task_routes`
+section (enabled flag, rankings file path, per-route id/pool/models, and
+ranking-prefixed load errors), and `/metrics` exposes an
+`arouter_task_routes` gauge labeled by use_case/policy/pool counting the
+activated candidates per route.
 
 Publication tooling now exists: `arouter rank apply --config <cfg> input.json…`
 validates each input bundle, then publishes additively-then-swap — history

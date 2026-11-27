@@ -4595,6 +4595,31 @@ async fn task_route_serving_scopes_and_listing() {
     let listed = body_string(resp).await;
     assert!(!listed.contains("arouter-coding-best"), "{listed}");
 
+    // /status.json exposes activation state; /metrics exposes route gauges
+    let status = status_json(&t).await;
+    let routes = status["task_routes"]["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["id"], "arouter-coding-best");
+    assert_eq!(routes[0]["pool"], "ondemand");
+    assert_eq!(
+        routes[0]["models"],
+        serde_json::json!(["p/alpha", "p/beta"])
+    );
+    assert_eq!(status["task_routes"]["enabled"], true);
+    let resp = t
+        .app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let metrics = body_string(resp).await;
+    assert!(
+        metrics.contains(
+            "arouter_task_routes{policy=\"best\",pool=\"ondemand\",use_case=\"coding\"} 2"
+        ),
+        "{metrics}"
+    );
+
     // token use-case scope narrows at request time (403, upstream untouched)
     let (_, tok) = t
         .tokens

@@ -295,6 +295,38 @@ async fn status(State(st): State<AppState>, headers: HeaderMap) -> Response {
                 "errors": rt.overlay.errors,
             }),
         );
+        // Task-route activation state (plan §Runtime integration): what
+        // is activated, from which file, and why routes may be missing.
+        // Load errors also appear in overlay.errors — duplicated here so
+        // ranking diagnostics are visible in one place.
+        root_obj.insert(
+            "task_routes".into(),
+            serde_json::json!({
+                "enabled": rt.cfg.ranking.task_routes,
+                "rankings_file": if rt.cfg.ranking.task_routes {
+                    std::path::Path::new(&rt.cfg.server.state_dir)
+                        .join("rankings.auto.json")
+                        .display()
+                        .to_string()
+                } else {
+                    String::new()
+                },
+                "routes": rt.task_routes.routes().map(|((use_case, policy), entry)| {
+                    serde_json::json!({
+                        "id": format!("arouter-{use_case}-{policy}"),
+                        "pool": entry.pool.as_str(),
+                        "models": entry.model_ids,
+                    })
+                }).collect::<Vec<_>>(),
+                "errors": rt
+                    .overlay
+                    .errors
+                    .iter()
+                    .filter(|e| e.starts_with("ranking:"))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            }),
+        );
         root_obj.insert(
             "quota".into(),
             serde_json::json!({
@@ -377,6 +409,21 @@ async fn metrics_scrape(State(st): State<AppState>, headers: HeaderMap) -> Respo
                 );
             }
         }
+    }
+    // Activated task routes (plan §Runtime integration): candidates per
+    // route. Zero for missing routes is implied — the series only exists
+    // for activated routes, mirroring quota window gauges.
+    for ((use_case, policy), entry) in rt.task_routes.routes() {
+        m.gauge_set(
+            metrics::N_TASK_ROUTES,
+            metrics::H_TASK_ROUTES,
+            &[
+                ("use_case", use_case.to_string()),
+                ("policy", policy.to_string()),
+                ("pool", entry.pool.as_str().to_string()),
+            ],
+            entry.model_ids.len() as f64,
+        );
     }
     // E3: quota gauges — window pct per provider + staleness.
     let q = st.quota.current();
