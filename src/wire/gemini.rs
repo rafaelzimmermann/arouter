@@ -1244,11 +1244,10 @@ pub(crate) async fn gemini_attempt(
         } else {
             code
         };
-        if retryable(effective) {
-            st.health.record_failure(&m.id, true);
+        st.health.record_failure(&m.id, retryable(effective));
+        if crate::serve::proxy::attempt::failover(effective) {
             return Err(fail(msg));
         }
-        st.health.record_failure(&m.id, false);
         return Ok(api_error_with(
             code,
             "upstream_error",

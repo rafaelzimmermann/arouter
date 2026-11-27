@@ -85,10 +85,6 @@ impl TapStream {
     /// - "upstream_error": the upstream stream broke — health failure
     ///   (retryable), attempt recorded
     fn finish(&mut self, status: &str) {
-        // F2: actual usage replaces the estimate hold exactly once
-        if let Some(g) = self.reserve.take() {
-            g.settle();
-        }
         if self.recorded {
             return;
         }
@@ -122,12 +118,18 @@ impl TapStream {
                 .map(|t| t.duration_since(self.t0).as_millis() as u64),
             degraded: self.meta.degraded,
         };
-        self.usage.record(rec.clone());
+        // F2: atomically swap estimate holds for actual settled spend
+        let (usage_id, token_id) = self
+            .reserve
+            .take()
+            .map(|g| g.settle_ids())
+            .unwrap_or((None, None));
+        self.usage.settle_and_record(usage_id, rec.clone());
         self.metrics.record(&rec);
         // E10b: accrue settled spend against the token's daily budget
         // ("aborted" streams keep their scanned tokens — they bill).
         self.tokens
-            .charge_by_caller(&self.meta.caller, rec.cost_usd);
+            .settle_by_caller(token_id, &self.meta.caller, rec.cost_usd);
     }
 }
 

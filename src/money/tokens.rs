@@ -125,9 +125,60 @@ struct File {
     token: Vec<TokenRecord>,
 }
 
+struct TokenHold {
+    id: u64,
+    name: String,
+    usd: f64,
+    day: String,
+    expires_unix: u64,
+}
+
+#[derive(Default)]
+struct StoreState {
+    records: BTreeMap<String, TokenRecord>,
+    holds: Vec<TokenHold>,
+    next_hold_id: u64,
+}
+
+impl StoreState {
+    fn held_usd(&self, name: &str, today: &str, now: u64) -> f64 {
+        self.holds
+            .iter()
+            .filter(|h| h.name == name && h.day == today && h.expires_unix > now)
+            .map(|h| h.usd)
+            .sum()
+    }
+}
+
+/// RAII hold against a token's daily spend cap. Released on drop (failed
+/// attempt or cancelled request) or settled atomically via
+/// [`TokenStore::settle_by_caller`].
+pub struct TokenReserveGuard {
+    store: std::sync::Arc<TokenStore>,
+    id: u64,
+    settled: AtomicBool,
+}
+
+impl TokenReserveGuard {
+    /// Mark settled and return the hold id for atomic settlement.
+    pub fn take_id(self) -> u64 {
+        self.settled.store(true, Ordering::SeqCst);
+        self.id
+    }
+}
+
+impl Drop for TokenReserveGuard {
+    fn drop(&mut self) {
+        if !self.settled.load(Ordering::SeqCst) {
+            self.store.release_hold(self.id);
+        }
+    }
+}
+
 pub struct TokenStore {
-    /// hash → record
-    inner: RwLock<BTreeMap<String, TokenRecord>>,
+    /// hash → record + in-flight daily-budget holds (one lock so
+    /// authenticate, admit, and settle are atomic)
+    inner: RwLock<StoreState>,
     path: PathBuf,
     /// Spend changed since the last durable save. Charges are frequent
     /// (once per settled stream); serializing + fsyncing the whole file
@@ -184,7 +235,7 @@ impl TokenStore {
     /// Ephemeral store for tests — `save` is a no-op.
     pub fn in_memory() -> Self {
         Self {
-            inner: RwLock::new(BTreeMap::new()),
+            inner: RwLock::new(StoreState::default()),
             path: PathBuf::new(),
             dirty: AtomicBool::new(false),
             save_lock: Mutex::new(()),
@@ -223,7 +274,11 @@ impl TokenStore {
             }
         }
         Ok(Self {
-            inner: RwLock::new(map),
+            inner: RwLock::new(StoreState {
+                records: map,
+                holds: Vec::new(),
+                next_hold_id: 0,
+            }),
             path,
             dirty: AtomicBool::new(false),
             save_lock: Mutex::new(()),
@@ -233,25 +288,102 @@ impl TokenStore {
     /// Verify a plaintext token. Also the spend-day rollover point.
     pub fn authenticate(&self, plaintext: &str) -> Result<Auth, AuthError> {
         let hash = sha_hex(plaintext);
+        let now = unix_now();
+        let today = utc_day(now);
         let mut inner = self.inner.write().unwrap();
-        let rec = inner.get_mut(&hash).ok_or(AuthError::Unknown)?;
-        if rec.revoked {
-            return Err(AuthError::Unknown);
-        }
-        let today = utc_day(unix_now());
-        if rec.spend_day != today {
-            rec.spent_today_usd = 0.0;
-            rec.spend_day = today;
-        }
-        if let Some(limit) = rec.scopes.daily_budget_usd {
-            if rec.spent_today_usd >= limit {
+        inner
+            .holds
+            .retain(|h| h.expires_unix > now && h.day == today);
+        let name_and_limit = {
+            let rec = inner.records.get_mut(&hash).ok_or(AuthError::Unknown)?;
+            if rec.revoked {
+                return Err(AuthError::Unknown);
+            }
+            if rec.spend_day != today {
+                rec.spent_today_usd = 0.0;
+                rec.spend_day = today.clone();
+            }
+            (
+                rec.name.clone(),
+                rec.scopes.clone(),
+                rec.spent_today_usd,
+                rec.scopes.daily_budget_usd,
+            )
+        };
+        let (name, scopes, spent, limit) = name_and_limit;
+        if let Some(limit) = limit {
+            let held = inner.held_usd(&name, &today, now);
+            if spent + held >= limit {
                 return Err(AuthError::BudgetExhausted);
             }
         }
-        Ok(Auth {
-            name: rec.name.clone(),
-            scopes: rec.scopes.clone(),
-        })
+        Ok(Auth { name, scopes })
+    }
+
+    /// Atomically check and reserve `est_usd` against a token's
+    /// `daily_budget_usd` cap so concurrent requests cannot oversubscribe it.
+    /// Returns `Ok(None)` for non-token callers, tokens without a daily cap,
+    /// or zero-cost estimates.
+    pub fn admit_by_caller(
+        self: &std::sync::Arc<Self>,
+        caller: &str,
+        est_usd: f64,
+    ) -> Result<Option<TokenReserveGuard>, crate::budget::Denial> {
+        if est_usd <= 0.0 {
+            return Ok(None);
+        }
+        let Some(name) = caller.strip_prefix(CALLER_PREFIX) else {
+            return Ok(None);
+        };
+        let now = unix_now();
+        let today = utc_day(now);
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .holds
+            .retain(|h| h.expires_unix > now && h.day == today);
+        let (spent, limit) = match inner.records.values_mut().find(|r| r.name == name) {
+            Some(rec) => {
+                if rec.spend_day != today {
+                    rec.spent_today_usd = 0.0;
+                    rec.spend_day = today.clone();
+                }
+                let Some(limit) = rec.scopes.daily_budget_usd else {
+                    return Ok(None);
+                };
+                (rec.spent_today_usd, limit)
+            }
+            None => return Ok(None),
+        };
+        let held = inner.held_usd(name, &today, now);
+        let total = spent + held;
+        if total + est_usd > limit {
+            return Err(crate::budget::Denial {
+                layer: "token",
+                window: "daily",
+                cap: limit,
+                spent: total,
+                est: est_usd,
+            });
+        }
+        inner.next_hold_id += 1;
+        let id = inner.next_hold_id;
+        inner.holds.push(TokenHold {
+            id,
+            name: name.to_string(),
+            usd: est_usd,
+            day: today,
+            expires_unix: now + crate::usage::RESERVATION_TTL_SECS,
+        });
+        Ok(Some(TokenReserveGuard {
+            store: self.clone(),
+            id,
+            settled: AtomicBool::new(false),
+        }))
+    }
+
+    /// Release an in-flight token hold without charging (failed attempt).
+    pub fn release_hold(&self, id: u64) {
+        self.inner.write().unwrap().holds.retain(|h| h.id != id);
     }
 
     /// Mint a token. Returns `(listed, plaintext)` — the plaintext is
@@ -265,7 +397,7 @@ impl TokenStore {
         validate_name(name)?;
         {
             let inner = self.inner.read().unwrap();
-            if inner.values().any(|r| r.name == name) {
+            if inner.records.values().any(|r| r.name == name) {
                 return Err(NameError(format!("token name {name:?} already exists")));
             }
         }
@@ -282,7 +414,11 @@ impl TokenStore {
             spend_day: utc_day(unix_now()),
         };
         let listed = listed_of(&rec);
-        self.inner.write().unwrap().insert(rec.hash.clone(), rec);
+        self.inner
+            .write()
+            .unwrap()
+            .records
+            .insert(rec.hash.clone(), rec);
         self.save_now();
         Ok((listed, plaintext))
     }
@@ -291,7 +427,7 @@ impl TokenStore {
     pub fn revoke(&self, id: &str) -> bool {
         let revoked = {
             let mut inner = self.inner.write().unwrap();
-            match inner.values_mut().find(|r| r.id == id) {
+            match inner.records.values_mut().find(|r| r.id == id) {
                 Some(rec) => {
                     rec.revoked = true;
                     true
@@ -308,25 +444,36 @@ impl TokenStore {
     /// Add spend for the token behind a caller name (`token:<name>`).
     /// Unknown names (config callers, anonymous) are a no-op.
     pub fn charge_by_caller(&self, caller: &str, usd: f64) {
-        if usd <= 0.0 {
+        self.settle_by_caller(None, caller, usd);
+    }
+
+    /// Atomically release a token budget hold (if any) and accrue actual
+    /// settled spend under one write lock.
+    pub fn settle_by_caller(&self, hold_id: Option<u64>, caller: &str, usd: f64) {
+        let name = caller.strip_prefix(CALLER_PREFIX);
+        if hold_id.is_none() && (usd <= 0.0 || name.is_none()) {
             return;
         }
-        let Some(name) = caller.strip_prefix(CALLER_PREFIX) else {
-            return;
-        };
         let today = utc_day(unix_now());
         let charged = {
             let mut inner = self.inner.write().unwrap();
-            match inner.values_mut().find(|r| r.name == name) {
-                Some(rec) => {
-                    if rec.spend_day != today {
-                        rec.spent_today_usd = 0.0;
-                        rec.spend_day = today;
+            if let Some(id) = hold_id {
+                inner.holds.retain(|h| h.id != id);
+            }
+            if usd > 0.0 {
+                match name.and_then(|n| inner.records.values_mut().find(|r| r.name == n)) {
+                    Some(rec) => {
+                        if rec.spend_day != today {
+                            rec.spent_today_usd = 0.0;
+                            rec.spend_day = today;
+                        }
+                        rec.spent_today_usd += usd;
+                        true
                     }
-                    rec.spent_today_usd += usd;
-                    true
+                    None => false,
                 }
-                None => false,
+            } else {
+                false
             }
         };
         if charged {
@@ -355,7 +502,13 @@ impl TokenStore {
 
     /// Admin listing (never the hash).
     pub fn list(&self) -> Vec<Listed> {
-        self.inner.read().unwrap().values().map(listed_of).collect()
+        self.inner
+            .read()
+            .unwrap()
+            .records
+            .values()
+            .map(listed_of)
+            .collect()
     }
 
     /// Atomic publish: tmp + fsync + rename (0600). Returns whether the
@@ -367,7 +520,14 @@ impl TokenStore {
         }
         let _publish = self.save_lock.lock().unwrap();
         let file = File {
-            token: self.inner.read().unwrap().values().cloned().collect(),
+            token: self
+                .inner
+                .read()
+                .unwrap()
+                .records
+                .values()
+                .cloned()
+                .collect(),
         };
         let text = match toml::to_string_pretty(&file) {
             Ok(t) => t,
@@ -545,9 +705,44 @@ mod tests {
         // forge the day forward: the next touch zeroes the spend
         {
             let mut inner = store.inner.write().unwrap();
-            let rec = inner.values_mut().next().unwrap();
+            let rec = inner.records.values_mut().next().unwrap();
             rec.spend_day = "2000-01-01".into();
         }
+        assert!(store.authenticate(&p).is_ok());
+    }
+
+    #[test]
+    fn token_budget_holds_prevent_oversubscription_and_release_on_drop() {
+        let store = std::sync::Arc::new(TokenStore::in_memory());
+        let (_, p) = store
+            .create(
+                "capped",
+                Scopes {
+                    daily_budget_usd: Some(1.0),
+                    ..Default::default()
+                },
+                "admin",
+            )
+            .unwrap();
+        let caller = format!("{CALLER_PREFIX}capped");
+        let h1 = store.admit_by_caller(&caller, 0.70).unwrap().unwrap();
+        // Second concurrent $0.50 request cannot both pass a $1.00 daily cap
+        let denied = store.admit_by_caller(&caller, 0.50).err().expect("denied");
+        assert_eq!(denied.layer, "token");
+        assert_eq!(denied.window, "daily");
+        // Dropping the hold (failed candidate) releases the budget
+        drop(h1);
+        let h2 = store.admit_by_caller(&caller, 0.70).unwrap().unwrap();
+        // Settling swaps the $0.70 hold for $0.25 actual spend atomically
+        store.settle_by_caller(Some(h2.take_id()), &caller, 0.25);
+        assert!(store.authenticate(&p).is_ok());
+        // Remaining $0.75 accepts a $0.75 hold, then authenticate sees exhaustion
+        let h3 = store.admit_by_caller(&caller, 0.75).unwrap().unwrap();
+        assert_eq!(
+            store.authenticate(&p).err(),
+            Some(AuthError::BudgetExhausted)
+        );
+        drop(h3);
         assert!(store.authenticate(&p).is_ok());
     }
 

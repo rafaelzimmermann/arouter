@@ -222,11 +222,21 @@ impl UsageLog {
     }
 
     pub fn record(&self, rec: UsageRecord) {
+        self.settle_and_record(None, rec);
+    }
+
+    /// Atomically release a budget reservation (if any) and record the
+    /// settled usage under a single state-lock acquisition, closing any
+    /// gap where concurrent admissions see neither the hold nor the spend.
+    pub fn settle_and_record(&self, reservation_id: Option<u64>, rec: UsageRecord) {
         let line = serde_json::to_string(&rec).unwrap_or_default();
         // Clone the append handle under the state lock, then do the I/O
         // after releasing it. `file_lock` keeps whole lines ordered.
         let file = {
             let mut inner = self.inner.lock().unwrap();
+            if let Some(id) = reservation_id {
+                inner.reservations.retain(|r| r.id != id);
+            }
             inner.total += 1;
             // budget ring: append + prune (ring is time-ordered)
             inner.ring.push_back(rec.clone());

@@ -77,6 +77,9 @@ struct Inner {
 /// Session + durable admin-credential state.
 pub struct Web {
     inner: Mutex<Inner>,
+    /// Serializes load-modify-save cycles on `web.toml` across concurrent
+    /// admin API writes so simultaneous edits cannot lose updates.
+    overlay_lock: Mutex<()>,
     ttl: Duration,
     enabled: bool,
     store: AdminStore,
@@ -120,6 +123,7 @@ impl Web {
                 auth_error,
                 failures: HashMap::new(),
             }),
+            overlay_lock: Mutex::new(()),
             ttl: Duration::from_secs(cfg.session_ttl_hours.max(1) * 3600),
             enabled: cfg.enabled,
             store,
@@ -132,6 +136,10 @@ impl Web {
 
     pub fn ttl_secs(&self) -> u64 {
         self.ttl.as_secs()
+    }
+
+    fn lock_overlay(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.overlay_lock.lock().unwrap()
     }
 
     /// No admin and no unreadable credential file: show the setup form.
@@ -776,7 +784,7 @@ pub async fn api_tokens_create(
     }
     if let Some(grades) = &parsed.grades {
         for g in grades {
-            if !rt.registry.ladder.list().contains(g) {
+            if rt.registry.ladder.rank(g).is_none() {
                 return bad_request(format!(
                     "unknown grade {g:?} (ladder: {})",
                     rt.registry.ladder.list()
@@ -786,13 +794,17 @@ pub async fn api_tokens_create(
     }
     if let Some(groups) = &parsed.groups {
         for g in groups {
-            // globs are allowed; at least one group must be able to match
-            if !rt
-                .registry
-                .groups
-                .iter()
-                .any(|grp| crate::glob::glob_match(g, &grp.id))
-            {
+            // globs are allowed; at least one group or advertised group-grade
+            // id (e.g. `arouter-subscription-A+`) must be able to match
+            let matched = rt.registry.groups.iter().any(|grp| {
+                crate::glob::glob_match(g, &grp.id)
+                    || grp
+                        .ladder
+                        .grades
+                        .iter()
+                        .any(|tok| crate::glob::glob_match(g, &format!("{}-{tok}", grp.id)))
+            });
+            if !matched {
                 let known: Vec<&str> = rt.registry.groups.iter().map(|x| x.id.as_str()).collect();
                 return bad_request(format!("no routing group matches {g:?} (known: {known:?})"));
             }
@@ -881,10 +893,12 @@ pub async fn api_models(State(st): State<AppState>, headers: HeaderMap) -> Respo
                 "provenance": m.provenance,
                 "wire": m.wire,
                 "disabled": false,
+                "removable": m.provenance == "overlay",
             })
         })
         .collect();
     for id in &rt.overlay.disabled {
+        let in_base = rt.base.models.iter().any(|m| m.id == *id);
         models.push(serde_json::json!({
             "id": id,
             "grade": "",
@@ -893,6 +907,7 @@ pub async fn api_models(State(st): State<AppState>, headers: HeaderMap) -> Respo
             "provenance": "hidden",
             "wire": "",
             "disabled": true,
+            "removable": !in_base,
         }));
     }
     let (overlay, load_errors) = crate::overlay::Overlay::load(&st.overlay_dir);
@@ -940,10 +955,11 @@ struct ModelStateBody {
 /// Load the overlay, mutate one entry, prune no-ops, dry-run, save,
 /// rebuild. Shared tail of the models write endpoints.
 fn overlay_write(st: &AppState, overlay: crate::overlay::Overlay) -> Response {
-    // dry-run BEFORE saving: a rejected write leaves the previous
-    // snapshot serving (docs/architecture.md)
+    // dry-run against `rt.base` (pre-overlay config) BEFORE saving: a
+    // rejected write leaves the previous snapshot serving, and already-
+    // disabled base models stay visible to the dry-run (docs/architecture.md)
     let rt = st.runtime();
-    let diag = overlay.dry_run(&rt.cfg);
+    let diag = overlay.dry_run(&rt.base);
     if !diag.errors.is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1000,6 +1016,7 @@ pub async fn api_models_state(
             return bad_request("weight must be > 0".into());
         }
     }
+    let _guard = st.web.lock_overlay();
     let rt = st.runtime();
     let known = rt.registry.models.iter().any(|m| m.id == parsed.id)
         || rt.overlay.disabled.contains(&parsed.id);
@@ -1073,6 +1090,12 @@ pub async fn api_models_add(
         Ok(b) => b,
         Err(e) => return bad_request(format!("invalid json: {e}")),
     };
+    if let Some(w) = parsed.weight {
+        if !(w.is_finite() && w > 0.0) {
+            return bad_request("weight must be > 0".into());
+        }
+    }
+    let _guard = st.web.lock_overlay();
     let rt = st.runtime();
     if rt.registry.models.iter().any(|m| m.id == parsed.id)
         || rt.overlay.disabled.contains(&parsed.id)
@@ -1081,11 +1104,6 @@ pub async fn api_models_add(
             "model {:?} already exists — use /api/models/state for disabled/weight",
             parsed.id
         ));
-    }
-    if let Some(w) = parsed.weight {
-        if !(w.is_finite() && w > 0.0) {
-            return bad_request("weight must be > 0".into());
-        }
     }
     drop(rt);
     let (mut overlay, _) = crate::overlay::Overlay::load(&st.overlay_dir);
@@ -1126,6 +1144,7 @@ pub async fn api_models_remove(
         Ok(b) => b,
         Err(e) => return bad_request(format!("invalid json: {e}")),
     };
+    let _guard = st.web.lock_overlay();
     let rt = st.runtime();
     let is_addition = rt
         .cfg
@@ -1133,9 +1152,11 @@ pub async fn api_models_remove(
         .iter()
         .any(|m| m.id == parsed.id && m.provenance == "overlay");
     let hidden_addition = !is_addition && {
-        // a born-disabled addition never entered the registry; it is
-        // removable iff it is not a manual/discovered model id
-        !rt.cfg.models.iter().any(|m| m.id == parsed.id) && rt.overlay.disabled.contains(&parsed.id)
+        // a born-disabled addition never entered the registry; check
+        // `rt.base.models` (pre-overlay) so disabled manual/discovered
+        // models are never misclassified as removable additions
+        !rt.base.models.iter().any(|m| m.id == parsed.id)
+            && rt.overlay.disabled.contains(&parsed.id)
     };
     if !is_addition && !hidden_addition {
         return bad_request(format!(
@@ -1185,21 +1206,24 @@ pub async fn api_quota_override(
         Ok(b) => b,
         Err(e) => return bad_request(format!("invalid json: {e}")),
     };
-    if parsed.provider.trim().is_empty() || parsed.label.trim().is_empty() {
+    let provider = parsed.provider.trim().to_string();
+    let label = parsed.label.trim().to_string();
+    if provider.is_empty() || label.is_empty() {
         return bad_request("provider and label must not be empty".into());
     }
     if !(parsed.pct.is_finite() && (0.0..=1.0).contains(&parsed.pct)) {
         return bad_request("pct must be within 0..=1".into());
     }
+    let _guard = st.web.lock_overlay();
     let now = crate::quota::unix_now();
     let expires_at = now + crate::overlay::clamp_ttl(parsed.ttl_secs);
     let (mut overlay, _) = crate::overlay::Overlay::load(&st.overlay_dir);
     overlay
         .quota
-        .retain(|o| !(o.provider == parsed.provider && o.label == parsed.label));
+        .retain(|o| !(o.provider == provider && o.label == label));
     overlay.quota.push(crate::overlay::QuotaOverride {
-        provider: parsed.provider.trim().to_string(),
-        label: parsed.label.trim().to_string(),
+        provider: provider.clone(),
+        label,
         pct: parsed.pct,
         reset_unix: parsed.reset_in_secs.map(|s| now + s),
         set_at: now,
@@ -1218,19 +1242,8 @@ pub async fn api_quota_override(
             ),
         );
     }
-    let o = overlay.quota.last().expect("just pushed");
-    st.quota.apply_manual(
-        &o.provider,
-        vec![crate::quota::QuotaWindow {
-            label: o.label.clone(),
-            pct: o.pct,
-            reset_unix: o.reset_unix,
-            pace: None,
-        }],
-        o.set_at,
-        o.expires_at,
-    );
-    Json(serde_json::json!({ "ok": true, "expires_at": o.expires_at })).into_response()
+    overlay.apply_quota_overrides_for(&provider, &st.quota, now);
+    Json(serde_json::json!({ "ok": true, "expires_at": expires_at })).into_response()
 }
 
 #[cfg(test)]

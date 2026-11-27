@@ -85,6 +85,15 @@ async function renderTokens() {
   }
 }
 
+function errMsg(r) {
+  if (r.body && r.body.error) {
+    return typeof r.body.error === "string"
+      ? r.body.error
+      : (r.body.error.message || JSON.stringify(r.body.error));
+  }
+  return String(r.status);
+}
+
 $("mktoken").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const budget = parseFloat($("tk-budget").value);
@@ -108,7 +117,7 @@ $("mktoken").addEventListener("submit", async (ev) => {
   } else {
     const once = $("tk-once");
     once.hidden = false;
-    once.textContent = "error: " + (r.body.error || r.status);
+    once.textContent = "error: " + errMsg(r);
   }
 });
 
@@ -148,22 +157,19 @@ async function renderModels() {
     }
     const td = document.createElement("td");
     td.className = "acts";
-    if (m.provenance === "overlay" || m.disabled) {
-      // only overlay additions (and born-disabled additions) can go away
-      if (m.provenance !== "hidden" || m.disabled) {
-        const rm = document.createElement("button");
-        rm.textContent = "remove";
-        rm.addEventListener("click", async () => {
-          const r2 = await api("/api/models/remove", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: m.id }),
-          });
-          if (r2.status !== 200) alert(r2.body.error || r2.status);
-          renderModels();
+    if (m.removable) {
+      const rm = document.createElement("button");
+      rm.textContent = "remove";
+      rm.addEventListener("click", async () => {
+        const r2 = await api("/api/models/remove", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: m.id }),
         });
-        td.append(rm);
-      }
+        if (r2.status !== 200) alert(errMsg(r2));
+        renderModels();
+      });
+      td.append(rm);
     }
     const tog = document.createElement("button");
     tog.textContent = m.disabled ? "enable" : "disable";
@@ -173,7 +179,7 @@ async function renderModels() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: m.id, disabled: !m.disabled }),
       });
-      if (r2.status !== 200) alert(r2.body.error || r2.status);
+      if (r2.status !== 200) alert(errMsg(r2));
       renderModels();
     });
     td.append(tog);
@@ -187,7 +193,7 @@ async function renderModels() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: m.id, weight: v }),
       });
-      if (r2.status !== 200) alert(r2.body.error || r2.status);
+      if (r2.status !== 200) alert(errMsg(r2));
       renderModels();
     });
     td.append(wt);
@@ -220,6 +226,8 @@ async function renderModels() {
 
 $("addmodel").addEventListener("submit", async (ev) => {
   ev.preventDefault();
+  const costIn = parseFloat($("am-cost-in").value);
+  const costOut = parseFloat($("am-cost-out").value);
   const r = await api("/api/models/add", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -229,9 +237,14 @@ $("addmodel").addEventListener("submit", async (ev) => {
       grade: $("am-grade").value.trim(),
       pool: csv($("am-pool").value),
       auth: $("am-auth").value.trim() || undefined,
+      cost_in: isNaN(costIn) ? undefined : costIn,
+      cost_out: isNaN(costOut) ? undefined : costOut,
     }),
   });
-  if (r.status !== 200) alert(r.body.error || r.status);
+  if (r.status !== 200) {
+    alert(errMsg(r));
+    return;
+  }
   $("addmodel").reset();
   renderModels();
 });
@@ -252,7 +265,10 @@ $("qovform").addEventListener("submit", async (ev) => {
       ttl_secs: isNaN(ttl) ? undefined : ttl,
     }),
   });
-  if (r.status !== 200) alert(r.body.error || r.status);
+  if (r.status !== 200) {
+    alert(errMsg(r));
+    return;
+  }
   $("qovform").reset();
   renderModels();
 });

@@ -87,6 +87,9 @@ enum Command {
     Status {
         #[arg(long)]
         bind: Option<String>,
+        /// Config path (used to resolve default bind)
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     /// List models / grades; `--write` persists auto-grades
     Models {
@@ -101,7 +104,11 @@ enum Command {
         config: Option<PathBuf>,
     },
     /// List configured profiles
-    Profiles,
+    Profiles {
+        /// Config path (default ~/.config/arouter/config.toml)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Generate shell completions
     Completions {
         #[arg(value_enum)]
@@ -239,13 +246,13 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        Command::Status { bind } => status(bind).await,
+        Command::Status { bind, config } => status(bind, config.as_deref()).await,
         Command::Models {
             grade,
             write,
             config,
         } => models(grade.as_deref(), write, config.as_deref()).await,
-        Command::Profiles => profiles(),
+        Command::Profiles { config } => profiles(config.as_deref()).await,
         Command::Completions { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "arouter", &mut std::io::stdout());
@@ -445,22 +452,7 @@ async fn serve(
     {
         let (overlay, _) =
             arouter::overlay::Overlay::load(std::path::Path::new(&cfg.server.state_dir));
-        let now = arouter::quota::unix_now();
-        for o in &overlay.quota {
-            if o.expires_at > now {
-                state.quota.apply_manual(
-                    &o.provider,
-                    vec![arouter::quota::QuotaWindow {
-                        label: o.label.clone(),
-                        pct: o.pct,
-                        reset_unix: o.reset_unix,
-                        pace: None,
-                    }],
-                    o.set_at,
-                    o.expires_at,
-                );
-            }
-        }
+        overlay.apply_quota_overrides(&state.quota, arouter::quota::unix_now());
     }
     {
         let quota = state.quota.clone();
@@ -732,10 +724,10 @@ async fn shutdown_signal() {
 
 // ─────────────────────────── read-only subcommands ───────────────────────────
 
-async fn status(bind: Option<String>) -> anyhow::Result<()> {
+async fn status(bind: Option<String>, config: Option<&std::path::Path>) -> anyhow::Result<()> {
     let bind = match bind {
         Some(b) => b,
-        None => Config::load(None)?.server.bind,
+        None => Config::load(config)?.server.bind,
     };
     let resp = reqwest::get(format!("http://{bind}/status.json")).await?;
     let json: serde_json::Value = resp.json().await?;
@@ -858,8 +850,8 @@ async fn models(
     Ok(())
 }
 
-fn profiles() -> anyhow::Result<()> {
-    let (cfg, reg) = futures::executor::block_on(local_registry(None))?;
+async fn profiles(config: Option<&std::path::Path>) -> anyhow::Result<()> {
+    let (cfg, reg) = local_registry(config).await?;
     if cfg.profiles.is_empty() {
         println!("no profiles configured — add [profiles.<name>] sections (see docs/profiles.md)");
         return Ok(());

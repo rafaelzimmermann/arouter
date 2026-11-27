@@ -1561,9 +1561,10 @@ async fn hand_edited_overlay_rejects_structure_edits_but_applies_rest() {
 
 #[tokio::test]
 async fn quota_override_sets_windows_and_lists() {
-    let up = good_json().await;
+    let (up, hits) = counting_good().await;
     let mut cfg = Config::default();
     cfg.models = vec![model("zai/glm-5.3", "A", &["quota"], &up, 1.0, (0.0, 0.0))];
+    cfg.quota.provider_map.insert("zai".into(), "z.ai".into());
     let t = test_app(cfg);
     let h = admin_headers(&t);
 
@@ -1572,8 +1573,8 @@ async fn quota_override_sets_windows_and_lists() {
         "/api/quota/override",
         &h,
         serde_json::json!({
-            "provider": "z.ai",
-            "label": "5h",
+            "provider": " z.ai ",
+            "label": " 5h ",
             "pct": 0.42,
             "reset_in_secs": 3600,
             "ttl_secs": 7200
@@ -1582,20 +1583,61 @@ async fn quota_override_sets_windows_and_lists() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
 
-    // status.json quota section carries the synthetic window
+    // status.json quota section carries the synthetic window as USED percent (0..=100)
     let s = status_json(&t).await;
     let w = &s["quota"]["providers"]["z.ai"]["windows"][0];
     assert_eq!(w["label"], "5h");
-    assert!((w["pct"].as_f64().unwrap() - 0.42).abs() < 1e-9);
+    assert!((w["pct"].as_f64().unwrap() - 58.0).abs() < 1e-9);
     assert_eq!(w["reset_in_secs"], 3600);
 
-    // and the management listing shows the override with its expiry
+    // adding a second window on the same provider preserves both windows
+    let resp = post_json(
+        &t.app,
+        "/api/quota/override",
+        &h,
+        serde_json::json!({
+            "provider": "z.ai",
+            "label": "weekly",
+            "pct": 0.80,
+            "reset_in_secs": 86400,
+            "ttl_secs": 7200
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let s = status_json(&t).await;
+    let windows = s["quota"]["providers"]["z.ai"]["windows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(windows.len(), 2);
+
+    // updating "5h" with whitespace trims before dedup, and 0.0 remaining = 100% used = exhausted
+    let resp = post_json(
+        &t.app,
+        "/api/quota/override",
+        &h,
+        serde_json::json!({
+            "provider": " z.ai ",
+            "label": " 5h ",
+            "pct": 0.0,
+            "reset_in_secs": 3600,
+            "ttl_secs": 7200
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = post_chat(&t.app, "/v1/chat/completions", "A", false, HeaderMap::new()).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "exhausted provider skipped");
+
+    // and the management listing shows the deduped overrides with expiry
     let resp = web_get(&t.app, "/api/models", h.clone()).await;
     let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    let o = &body["quota_overrides"][0];
-    assert_eq!(o["provider"], "z.ai");
-    assert_eq!(o["active"], true);
-    assert_eq!(o["set_by"], "admin-session");
+    let overrides = body["quota_overrides"].as_array().unwrap();
+    assert_eq!(overrides.len(), 2);
+    assert_eq!(overrides[0]["provider"], "z.ai");
+    assert_eq!(overrides[0]["active"], true);
+    assert_eq!(overrides[0]["set_by"], "admin-session");
 
     // invalid pct is rejected
     let resp = post_json(
@@ -2632,10 +2674,14 @@ async fn per_request_cap_skips_to_cheaper_candidate() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(hstr(&resp, "x-arouter-upstream"), "or/cheap");
+    let cost: f64 = hstr(&resp, "x-arouter-cost-usd").parse().unwrap();
     let rem: f64 = hstr(&resp, "x-arouter-budget-remaining-today")
         .parse()
         .unwrap();
-    assert!((rem - 1.0).abs() < 1e-6, "remaining {rem}");
+    assert!(
+        (rem - (1.0 - cost)).abs() < 1e-5,
+        "remaining {rem} (cost {cost})"
+    );
 }
 
 #[tokio::test]
@@ -4051,4 +4097,253 @@ async fn ambiguous_model_aliases_require_canonical_ids() {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(hstr(&resp, "x-arouter-upstream"), selector);
     }
+}
+
+#[tokio::test]
+async fn overlay_disable_allows_subsequent_writes_and_blocks_removing_base_models() {
+    let (a_up, a_hits) = counting_good().await;
+    let (b_up, _b_hits) = counting_good().await;
+    let (c_up, _c_hits) = counting_good().await;
+    let mut cfg = Config::default();
+    cfg.models = vec![
+        model("zai/glm-5.3", "A", &["quota"], &a_up, 1.0, (0.0, 0.0)),
+        model("deepseek/v4.x", "B", &["quota"], &b_up, 1.0, (0.0, 0.0)),
+    ];
+    let t = test_app(cfg);
+    let h = admin_headers(&t);
+
+    // Disable manual model A
+    let resp = post_json(
+        &t.app,
+        "/api/models/state",
+        &h,
+        serde_json::json!({"id": "zai/glm-5.3", "disabled": true}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+
+    // /api/models reports disabled base model as NOT removable
+    let resp = web_get(&t.app, "/api/models", h.clone()).await;
+    let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let entry_a = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "zai/glm-5.3")
+        .expect("disabled model listed");
+    assert_eq!(entry_a["disabled"], true);
+    assert_eq!(entry_a["removable"], false);
+
+    // Attempting to remove a disabled manual model must be rejected (400),
+    // and must NOT silently re-enable it.
+    let resp = post_json(
+        &t.app,
+        "/api/models/remove",
+        &h,
+        serde_json::json!({"id": "zai/glm-5.3"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = post_chat(
+        &t.app,
+        "/v1/chat/completions",
+        "arouter-subscription-A",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(a_hits.load(Ordering::SeqCst), 0, "still disabled");
+    assert_eq!(hstr(&resp, "x-arouter-upstream"), "deepseek/v4.x");
+
+    // Subsequent overlay writes (weight edit + addition) must succeed while A
+    // stays disabled (dry-run uses rt.base, not rt.cfg).
+    let resp = post_json(
+        &t.app,
+        "/api/models/state",
+        &h,
+        serde_json::json!({"id": "deepseek/v4.x", "weight": 3.0}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+
+    let resp = post_json(
+        &t.app,
+        "/api/models/add",
+        &h,
+        serde_json::json!({
+            "id": "custom/added",
+            "base_url": c_up,
+            "grade": "B",
+            "pool": ["quota"]
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+
+    // Disable the overlay addition, verify removable=true, then remove it
+    let resp = post_json(
+        &t.app,
+        "/api/models/state",
+        &h,
+        serde_json::json!({"id": "custom/added", "disabled": true}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+    let resp = web_get(&t.app, "/api/models", h.clone()).await;
+    let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let entry_c = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "custom/added")
+        .expect("disabled overlay addition listed");
+    assert_eq!(entry_c["removable"], true);
+
+    let resp = post_json(
+        &t.app,
+        "/api/models/remove",
+        &h,
+        serde_json::json!({"id": "custom/added"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+}
+
+#[tokio::test]
+async fn local_fallback_serves_even_when_quota_prefix_is_exhausted() {
+    let (quota_up, quota_hits) = counting_good().await;
+    let (local_up, local_hits) = counting_good().await;
+    let mut cfg = Config::default();
+    cfg.models = vec![
+        model("shared/cloud", "A", &["quota"], &quota_up, 1.0, (0.0, 0.0)),
+        model("shared/local", "A", &["local"], &local_up, 1.0, (0.0, 0.0)),
+    ];
+    let t = test_app(cfg);
+    let now = arouter::quota::unix_now();
+    t.quota.apply(
+        "shared",
+        vec![arouter::quota::QuotaWindow {
+            label: "5h".into(),
+            pct: 100.0,
+            reset_unix: Some(now + 3600),
+            pace: None,
+        }],
+        now,
+    );
+
+    // Subscription group falls back to local; the local model shares prefix
+    // "shared" with the exhausted quota model and must still serve.
+    let resp = post_chat(
+        &t.app,
+        "/v1/chat/completions",
+        "arouter-subscription-A",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+    assert_eq!(hstr(&resp, "x-arouter-upstream"), "shared/local");
+    assert_eq!(hstr(&resp, "x-arouter-pool"), "local");
+    assert_eq!(quota_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn token_scope_validation_and_budget_headers() {
+    let up = good_json().await;
+    let mut cfg = Config::default();
+    cfg.models = vec![model("or/paid", "A", &["ondemand"], &up, 1.0, (10.0, 20.0))];
+    cfg.pool.insert(
+        "ondemand".into(),
+        arouter::config::PoolConfig {
+            preference: "cheapest".into(),
+            budget: Some(arouter::config::BudgetConfig {
+                daily_usd: 10.0,
+                ..Default::default()
+            }),
+        },
+    );
+    let t = test_app(cfg);
+    let h = admin_headers(&t);
+
+    // Substring grade tokens must be rejected
+    for bad in ["+", ",", "", "A, B"] {
+        let resp = post_json(
+            &t.app,
+            "/api/tokens",
+            &h,
+            serde_json::json!({"name": "badgrade", "grades": [bad]}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "grade {bad:?}");
+    }
+
+    // Group-grade patterns matching advertised `/v1/models` ids must be accepted
+    let resp = post_json(
+        &t.app,
+        "/api/tokens",
+        &h,
+        serde_json::json!({
+            "name": "grade-scoped",
+            "groups": ["arouter-ondemand-A"],
+            "pools": ["ondemand"],
+            "grades": ["A"],
+            "daily_budget_usd": 5.0
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "{}",
+        body_string(resp).await
+    );
+    let created: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let tok = created["token"].as_str().unwrap().to_string();
+
+    // Non-streaming ondemand response includes its own settled cost in
+    // X-Arouter-Budget-Remaining-Today
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-ondemand-A",
+        false,
+        bearer(&tok),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cost: f64 = hstr(&resp, "x-arouter-cost-usd").parse().unwrap();
+    let rem: f64 = hstr(&resp, "x-arouter-budget-remaining-today")
+        .parse()
+        .unwrap();
+    assert!(cost > 0.0);
+    assert!(
+        (rem - (10.0 - cost)).abs() < 1e-4,
+        "remaining {rem} should equal 10.0 - {cost}"
+    );
+
+    // A token whose daily budget is smaller than the request estimate is
+    // denied at preflight (402 with layer=token)
+    let (_, tiny) = t
+        .tokens
+        .create(
+            "tiny",
+            arouter::tokens::Scopes {
+                daily_budget_usd: Some(0.0001),
+                ..Default::default()
+            },
+            "test",
+        )
+        .unwrap();
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-ondemand-A",
+        false,
+        bearer(&tiny),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    let body = body_string(resp).await;
+    assert!(body.contains("\"layer\":\"token\""), "{body}");
 }

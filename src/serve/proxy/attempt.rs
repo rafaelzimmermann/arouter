@@ -70,11 +70,6 @@ pub(crate) async fn try_candidates(
         if upstream_attempts >= max_attempts {
             break;
         }
-        // Quota can change while this precomputed candidate list is being
-        // walked (for example after an upstream wallet-credit 402).
-        if !quota::model_available(&st.quota.current(), &rt.provider_map, m) {
-            continue;
-        }
         // F13: per-candidate serving pool — mixed-pool member-form groups
         // need each member's own pool for the budget guards, headers and
         // labels below. Identical to the request pool everywhere else.
@@ -83,6 +78,12 @@ pub(crate) async fn try_candidates(
         } else {
             m.pools.first().map(|s| s.as_str()).unwrap_or(pool)
         };
+        // Quota can change while this precomputed candidate list is being
+        // walked (for example after an upstream wallet-credit 402). Local
+        // models never consume provider subscription quota.
+        if pool != "local" && !quota::model_available(&st.quota.current(), &rt.provider_map, m) {
+            continue;
+        }
         // Settled into relay_success / TapStream on success; dropped
         // (hold released) when this candidate fails (review F2).
         let mut reserve: Option<budget::ReserveGuard> = None;
@@ -101,8 +102,8 @@ pub(crate) async fn try_candidates(
                 continue;
             }
             let est_usd = quota::est_cost(m, est);
-            match budget::admit(&st.usage, &rt.cfg, profile, caller, est_usd) {
-                Ok(g) => reserve = Some(g),
+            let g = match budget::admit(&st.usage, &rt.cfg, profile, caller, est_usd) {
+                Ok(g) => g,
                 Err(d) => {
                     tracing::info!(
                         model = m.id,
@@ -116,6 +117,65 @@ pub(crate) async fn try_candidates(
                     // keep the FIRST (cheapest-candidate) denial: it names the
                     // guard that stopped the model the caller would have gotten
                     // — later, pricier candidates' denials are less actionable
+                    if err.denial.is_none() {
+                        err.denial = Some(d);
+                    }
+                    err.last_error = format!(
+                        "{}: budget {} {}",
+                        m.id,
+                        err.denial.as_ref().unwrap().layer,
+                        err.denial.as_ref().unwrap().window
+                    );
+                    err.attempts += 1;
+                    err.denials += 1;
+                    continue;
+                }
+            };
+            match st.tokens.admit_by_caller(&caller.name, est_usd) {
+                Ok(Some(tg)) => reserve = Some(g.with_token(tg)),
+                Ok(None) => reserve = Some(g),
+                Err(d) => {
+                    drop(g);
+                    tracing::info!(
+                        model = m.id,
+                        layer = d.layer,
+                        window = d.window,
+                        "token budget preflight skip (est ${:.4}, spent ${:.4}, cap ${:.4})",
+                        d.est,
+                        d.spent,
+                        d.cap
+                    );
+                    if err.denial.is_none() {
+                        err.denial = Some(d);
+                    }
+                    err.last_error = format!(
+                        "{}: budget {} {}",
+                        m.id,
+                        err.denial.as_ref().unwrap().layer,
+                        err.denial.as_ref().unwrap().window
+                    );
+                    err.attempts += 1;
+                    err.denials += 1;
+                    continue;
+                }
+            }
+        } else if m.cost_in > 0.0 || m.cost_out > 0.0 {
+            let est_usd = quota::est_cost(m, est);
+            match st.tokens.admit_by_caller(&caller.name, est_usd) {
+                Ok(Some(tg)) => {
+                    reserve = Some(budget::ReserveGuard::token_only(st.usage.clone(), tg));
+                }
+                Ok(None) => {}
+                Err(d) => {
+                    tracing::info!(
+                        model = m.id,
+                        layer = d.layer,
+                        window = d.window,
+                        "token budget preflight skip (est ${:.4}, spent ${:.4}, cap ${:.4})",
+                        d.est,
+                        d.spent,
+                        d.cap
+                    );
                     if err.denial.is_none() {
                         err.denial = Some(d);
                     }
@@ -760,23 +820,22 @@ pub(crate) async fn relay_success(
             _ => unreachable!("non-streaming relay always has a buffered body"),
         };
         let (tin, tout) = extract_usage(&bytes);
-        // F2: the actual record replaces the estimate hold first —
-        // settle-then-record keeps spend from double-counting
-        if let Some(g) = reserve {
-            g.settle();
-        }
         let rec = rec_meta(tin, tout, None, t0.elapsed().as_millis() as u64);
+        // F2: atomically swap estimate holds for actual settled spend so
+        // concurrent admissions see no gap and remaining_today includes this request
+        let (usage_id, token_id) = reserve.map(|g| g.settle_ids()).unwrap_or((None, None));
+        st.usage.settle_and_record(usage_id, rec.clone());
+        st.metrics.record(&rec);
+        // E10b: token daily budgets accrue settled spend (failures cost
+        // nothing and are not charged).
+        st.tokens
+            .settle_by_caller(token_id, &caller.name, rec.cost_usd);
         if pool == "ondemand" {
             builder = builder.header(hdr::COST, format!("{:.6}", rec.cost_usd));
             if let Some(rem) = budget::remaining_today(&st.usage, &rt.cfg, profile, caller) {
                 builder = builder.header(hdr::BUDGET_REMAINING, format!("{:.6}", rem));
             }
         }
-        st.usage.record(rec.clone());
-        st.metrics.record(&rec);
-        // E10b: token daily budgets accrue settled spend (failures cost
-        // nothing and are not charged).
-        st.tokens.charge_by_caller(&caller.name, rec.cost_usd);
         if wire == Wire::Anthropic {
             let translated = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .map(|v| crate::translate::openai_to_anthropic(&v))

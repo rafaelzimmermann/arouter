@@ -106,6 +106,20 @@ pub struct QuotaOverride {
     pub expires_at: u64,
 }
 
+impl QuotaOverride {
+    /// Convert a stored override (`pct` = remaining fraction `0..=1`) into a
+    /// [`crate::quota::QuotaWindow`] (`pct` = used percent `0..=100`).
+    pub fn to_window(&self) -> crate::quota::QuotaWindow {
+        let used_pct = ((1.0 - self.pct) * 100.0).clamp(0.0, 100.0);
+        crate::quota::QuotaWindow {
+            label: self.label.clone(),
+            pct: used_pct,
+            reset_unix: self.reset_unix,
+            pace: None,
+        }
+    }
+}
+
 /// Outcome of merging an overlay onto a config — surfaced through
 /// `/status.json` (`overlay.disabled`, `overlay.errors`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -288,6 +302,46 @@ impl Overlay {
         }
         fs::rename(&tmp, &path)
     }
+
+    /// Replay all active (`expires_at > now`) manual quota overrides into
+    /// `quota`, grouped by provider so multiple window overrides for the same
+    /// provider are preserved together without clobbering each other.
+    pub fn apply_quota_overrides(&self, quota: &crate::quota::QuotaWatcher, now: u64) {
+        let mut by_provider: std::collections::BTreeMap<&str, Vec<&QuotaOverride>> =
+            std::collections::BTreeMap::new();
+        for o in &self.quota {
+            if o.expires_at > now {
+                by_provider.entry(o.provider.as_str()).or_default().push(o);
+            }
+        }
+        for (provider, group) in by_provider {
+            let windows = group.iter().map(|o| o.to_window()).collect();
+            let set_at = group.iter().map(|o| o.set_at).max().unwrap_or(now);
+            let expires_at = group.iter().map(|o| o.expires_at).max().unwrap_or(now);
+            quota.apply_manual(provider, windows, set_at, expires_at);
+        }
+    }
+
+    /// Apply all active (`expires_at > now`) overrides for a single provider.
+    pub fn apply_quota_overrides_for(
+        &self,
+        provider: &str,
+        quota: &crate::quota::QuotaWatcher,
+        now: u64,
+    ) {
+        let group: Vec<&QuotaOverride> = self
+            .quota
+            .iter()
+            .filter(|o| o.provider == provider && o.expires_at > now)
+            .collect();
+        if group.is_empty() {
+            return;
+        }
+        let windows = group.iter().map(|o| o.to_window()).collect();
+        let set_at = group.iter().map(|o| o.set_at).max().unwrap_or(now);
+        let expires_at = group.iter().map(|o| o.expires_at).max().unwrap_or(now);
+        quota.apply_manual(provider, windows, set_at, expires_at);
+    }
 }
 
 fn validate_addition(m: &crate::config::ModelConfig, ladder: &[String]) -> Result<(), String> {
@@ -317,12 +371,8 @@ fn validate_addition(m: &crate::config::ModelConfig, ladder: &[String]) -> Resul
             ));
         }
     }
-    let url = reqwest::Client::new()
-        .get(&m.base_url)
-        .build()
-        .map_err(|e| format!("{}: base_url invalid ({e})", m.id))?
-        .url()
-        .clone();
+    let url = reqwest::Url::parse(&m.base_url)
+        .map_err(|e| format!("{}: base_url invalid ({e})", m.id))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("{}: base_url must be http(s)", m.id));
     }

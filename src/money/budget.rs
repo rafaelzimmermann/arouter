@@ -168,14 +168,15 @@ pub fn admit(
     )?;
     Ok(ReserveGuard {
         usage: usage.clone(),
-        id,
+        id: Some(id),
+        token: None,
         settled: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
 /// RAII budget hold. Dropping releases it (request failed, was
-/// cancelled, or never happened); `settle()` releases it when the
-/// actual usage record replaces the estimate.
+/// cancelled, or never happened); `settle()` / `settle_ids()` releases it
+/// when the actual usage record replaces the estimate.
 impl std::fmt::Debug for ReserveGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // id-only: the hold itself has no interesting state
@@ -187,22 +188,57 @@ impl std::fmt::Debug for ReserveGuard {
 
 pub struct ReserveGuard {
     usage: std::sync::Arc<UsageLog>,
-    id: u64,
+    id: Option<u64>,
+    token: Option<crate::tokens::TokenReserveGuard>,
     settled: std::sync::atomic::AtomicBool,
 }
 
 impl ReserveGuard {
-    pub fn settle(self) {
+    pub fn with_token(mut self, token: crate::tokens::TokenReserveGuard) -> Self {
+        self.token = Some(token);
+        self
+    }
+
+    pub fn token_only(
+        usage: std::sync::Arc<UsageLog>,
+        token: crate::tokens::TokenReserveGuard,
+    ) -> Self {
+        Self {
+            usage,
+            id: None,
+            token: Some(token),
+            settled: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn settle(mut self) {
         self.settled
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.usage.release_reservation(self.id);
+        if let Some(id) = self.id {
+            self.usage.release_reservation(id);
+        }
+        // dropping `self.token` releases the token hold
+        drop(self.token.take());
+    }
+
+    /// Consume this guard without immediately releasing the holds, returning
+    /// `(usage_reservation_id, token_hold_id)` so callers can atomically
+    /// settle them together with actual recorded spend.
+    pub fn settle_ids(mut self) -> (Option<u64>, Option<u64>) {
+        self.settled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let usage_id = self.id.take();
+        let token_id = self.token.take().map(|t| t.take_id());
+        (usage_id, token_id)
     }
 }
 
 impl Drop for ReserveGuard {
     fn drop(&mut self) {
         if !self.settled.load(std::sync::atomic::Ordering::SeqCst) {
-            self.usage.release_reservation(self.id);
+            if let Some(id) = self.id {
+                self.usage.release_reservation(id);
+            }
         }
     }
 }
