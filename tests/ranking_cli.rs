@@ -604,3 +604,234 @@ fn rank_rollback_restores_history_and_revalidates_against_current_config() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn rank_shadow_compares_task_routes_to_legacy_routing_read_only() {
+    let dir = std::env::temp_dir().join(format!("arouter-rank-shadow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // alpha: higher quality, pricier; beta: cheaper. Legacy ondemand
+    // preference is cheapest-first, so legacy picks beta while the
+    // best-policy route picks alpha. gamma is mapped but unevidenced.
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[server]\nstate_dir = {:?}\n\n\
+             [[models]]\nid = \"p/alpha\"\ngrade = \"A\"\n\
+             pool = [\"ondemand\"]\nbase_url = \"http://127.0.0.1:1/v1\"\n\
+             context = 128000\ncost_in = 2.0\ncost_out = 4.0\n\n\
+             [[models]]\nid = \"p/beta\"\ngrade = \"A\"\n\
+             pool = [\"ondemand\"]\nbase_url = \"http://127.0.0.1:1/v1\"\n\
+             context = 128000\ncost_in = 1.0\ncost_out = 2.0\n\n\
+             [[models]]\nid = \"p/gamma\"\ngrade = \"B\"\n\
+             pool = [\"ondemand\"]\nbase_url = \"http://127.0.0.1:1/v1\"\n\
+             context = 128000\ncost_in = 1.0\ncost_out = 1.0\n\n\
+             [[ranking.models]]\nmodel_id = \"p/alpha\"\n\
+             canonical_id = \"canon/alpha\"\naccount_ref = \"acct-1\"\n\
+             evaluation_setup = \"setup-v1\"\n\
+             input_per_mtok = 2.0\noutput_per_mtok = 4.0\n\n\
+             [[ranking.models]]\nmodel_id = \"p/beta\"\n\
+             canonical_id = \"canon/beta\"\naccount_ref = \"acct-1\"\n\
+             evaluation_setup = \"setup-v1\"\n\
+             input_per_mtok = 1.0\noutput_per_mtok = 2.0\n\n\
+             [[ranking.models]]\nmodel_id = \"p/gamma\"\n\
+             canonical_id = \"canon/gamma\"\naccount_ref = \"acct-1\"\n\
+             evaluation_setup = \"setup-v1\"\n",
+            dir.join("state")
+        ),
+    )
+    .unwrap();
+    let state = dir.join("state");
+
+    // bundle with per-model quality, price, and optional refusal rate
+    let bundle = |alpha_quality: f64, beta_quality: f64, refusal: Option<f64>| {
+        let model = |upstream: &str, canonical: &str, price: f64, quality: f64| {
+            let variant_key = arouter::ranking::schema::ModelVariant {
+                canonical_id: canonical.into(),
+                context_tokens: Some(128000),
+                evaluation_setup: Some("setup-v1".into()),
+                ..Default::default()
+            }
+            .key();
+            json!({
+                "offering": {
+                    "variant": {"canonical_id": canonical, "revision": null,
+                        "reasoning_effort": null, "quantization": null,
+                        "context_tokens": 128000, "evaluation_setup": "setup-v1"},
+                    "provider": "p", "account": "acct-1", "upstream_id": upstream,
+                    "wire": "openai",
+                    "pricing": {"currency": "USD",
+                        "uncached_input_per_mtok": price,
+                        "cached_input_per_mtok": null,
+                        "output_per_mtok": price,
+                        "other_billable": [], "observed_at_unix": null},
+                    "capabilities": {"vision": "unknown", "reasoning": "unknown",
+                        "tools": "unknown", "structured_output": "unknown"},
+                    "pools": ["ondemand"], "profiles": []
+                },
+                "evidence": {
+                    "subject": {"Offering": {
+                        "offering_id": serde_json::to_string(
+                            &("p", "acct-1", upstream)).unwrap(),
+                        "variant_key": variant_key}},
+                    "use_case": "coding", "source": "suite",
+                    "source_kind": "local-evaluation", "recipe_version": "v1",
+                    "measurements": {"quality": {"value": quality, "uncertainty": 2.0},
+                        "samples": 30,
+                        "unnecessary_refusal_rate": refusal},
+                    "coverage": {"evaluated": 30, "required": 30},
+                    "provenance": {"source_revision": "r1", "artifact_ref": "art-1",
+                        "raw_results": []},
+                    "observed_at_unix": 95, "confidence": "high"
+                },
+                "usage": {"profile_version": "w1", "uncached_input_tokens": 1000,
+                    "cached_input_tokens": 0, "output_tokens": 1000, "other_units": []}
+            })
+        };
+        json!({
+            "schema_version": 1,
+            "rules": {
+                "use_case": "coding", "policy": "best", "pool": "ondemand",
+                "source": "suite", "recipe_version": "v1", "workload_version": "w1",
+                "now": 100, "max_evidence_age_secs": 60, "max_price_age_secs": 60,
+                "min_samples": 10, "quality_floor": 50.0, "quality_gap": 5.0,
+                "max_task_usd": 1.0
+            },
+            "candidates": [
+                model("alpha", "canon/alpha", 2.0, alpha_quality),
+                model("beta", "canon/beta", 1.0, beta_quality)
+            ]
+        })
+    };
+    // best policy prefers quality: alpha wins; legacy (cheapest) prefers beta
+    let alpha_wins = dir.join("alpha.json");
+    std::fs::write(
+        &alpha_wins,
+        serde_json::to_vec(&bundle(90.0, 80.0, Some(0.05))).unwrap(),
+    )
+    .unwrap();
+    // beta wins both: task route and legacy agree
+    let beta_wins = dir.join("beta.json");
+    std::fs::write(
+        &beta_wins,
+        serde_json::to_vec(&bundle(70.0, 85.0, None)).unwrap(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_arouter"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+    };
+    let cfg = cfg_path.to_str().unwrap();
+
+    // no active rankings yet: churn section is empty, comparison reported
+    let shadow = run(&[
+        "rank",
+        "shadow",
+        "--config",
+        cfg,
+        alpha_wins.to_str().unwrap(),
+    ]);
+    assert!(
+        shadow.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shadow.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&shadow.stdout).unwrap();
+    let route = &report["routes"][0];
+    assert_eq!(route["route"], "arouter-coding-best");
+    assert_eq!(route["task_pick"], "p/alpha");
+    assert_eq!(route["legacy_pick"], "p/beta");
+    assert_eq!(route["agrees"], false);
+    // alpha sits second in the legacy (cheapest-first) order
+    assert_eq!(route["task_pick_legacy_position"], 1);
+    assert_eq!(
+        route["legacy_candidates"],
+        json!(["p/beta", "p/alpha", "p/gamma"])
+    );
+    // workload cost: alpha 0.004 vs beta 0.002 → delta 0.002
+    let delta = route["cost_delta_usd"].as_f64().unwrap();
+    assert!((delta - 0.002).abs() < 1e-9, "delta {delta}");
+    // refusal diagnostic travels with the pick
+    assert_eq!(route["refusal"]["rate"], 0.05);
+    assert_eq!(route["refusal"]["samples"], 30);
+    // gamma is mapped but unevidenced → 2 of 3 offerings covered
+    assert_eq!(
+        report["coverage"],
+        json!({"offerings_total": 3, "offerings_with_evidence": 2})
+    );
+    assert_eq!(report["churn"], json!([]));
+    // read-only: nothing written
+    assert!(!state.join("rankings.auto.json").exists());
+    assert!(state
+        .read_dir()
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(true));
+
+    // agreement case: beta wins quality and legacy
+    let shadow = run(&[
+        "rank",
+        "shadow",
+        "--config",
+        cfg,
+        beta_wins.to_str().unwrap(),
+    ]);
+    assert!(shadow.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&shadow.stdout).unwrap();
+    let route = &report["routes"][0];
+    assert_eq!(route["task_pick"], "p/beta");
+    assert_eq!(route["agrees"], true);
+    assert_eq!(route["cost_delta_usd"], 0.0);
+    assert!(route["refusal"].is_null());
+
+    // churn vs an active file: apply alpha-wins, then shadow both bundles
+    let apply = run(&[
+        "rank",
+        "apply",
+        "--config",
+        cfg,
+        alpha_wins.to_str().unwrap(),
+    ]);
+    assert!(apply.status.success());
+    let before = std::fs::read_to_string(state.join("rankings.auto.json")).unwrap();
+    let shadow = run(&[
+        "rank",
+        "shadow",
+        "--config",
+        cfg,
+        beta_wins.to_str().unwrap(),
+    ]);
+    assert!(shadow.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&shadow.stdout).unwrap();
+    assert_eq!(
+        report["churn"],
+        json!([{"route": "arouter-coding-best", "status": "changed"}]),
+        "candidate reorder is churn"
+    );
+    // still read-only: the active file is untouched by shadowing
+    assert_eq!(
+        std::fs::read_to_string(state.join("rankings.auto.json")).unwrap(),
+        before
+    );
+
+    // shadowing the SAME bundle that is active reports unchanged
+    let shadow = run(&[
+        "rank",
+        "shadow",
+        "--config",
+        cfg,
+        alpha_wins.to_str().unwrap(),
+    ]);
+    assert!(shadow.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&shadow.stdout).unwrap();
+    assert_eq!(
+        report["churn"],
+        json!([{"route": "arouter-coding-best", "status": "unchanged"}])
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

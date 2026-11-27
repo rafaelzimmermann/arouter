@@ -89,6 +89,7 @@ pub mod ops {
     pub mod init;
     pub mod overlay;
     pub mod rank;
+    pub mod rank_shadow;
 }
 
 // Compatibility re-exports: the layer map above is canonical, while these

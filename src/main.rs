@@ -147,6 +147,17 @@ enum RankCommand {
         /// History snapshot ids (`{state_dir}/ranking-history/<id>.json`)
         snapshot_ids: Vec<String>,
     },
+    /// Step 5 (plan §Implementation sequence): compare proposed task-route
+    /// decisions against legacy grade routing — agreement, coverage, cost
+    /// deltas, refusal diagnostics, and churn vs the active rankings.
+    /// Read-only: never publishes, never signals the daemon
+    Shadow {
+        /// Config path (for `server.state_dir` and identity mappings)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// One validated ranking input bundle per route
+        inputs: Vec<PathBuf>,
+    },
 }
 
 /// host[:port] → http://host:port/status.json (http scheme optional)
@@ -218,6 +229,23 @@ async fn main() -> anyhow::Result<()> {
                         "note": "reload the daemon (SIGHUP or config change) to activate; \
                                   serving only uses these when ranking.task_routes = true",
                     })
+                }
+                RankCommand::Shadow { config, inputs } => {
+                    if inputs.is_empty() {
+                        anyhow::bail!("rank shadow needs at least one input bundle");
+                    }
+                    let cfg = arouter::config::Config::load(config.as_deref())?;
+                    let state_dir = std::path::PathBuf::from(arouter::config::expand_tilde(
+                        &cfg.server.state_dir,
+                    ));
+                    let loaded = inputs
+                        .iter()
+                        .map(|p| arouter::ops::rank::load(p))
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    let report =
+                        arouter::ops::rank_shadow::shadow_report(&cfg, &loaded, &state_dir)
+                            .map_err(anyhow::Error::msg)?;
+                    serde_json::to_value(report)?
                 }
                 RankCommand::Rollback {
                     config,

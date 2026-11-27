@@ -521,8 +521,24 @@ B-grade quota model), a quota-pool-scoped token cannot reach the ondemand
 route, cross-pool fallback granted in config still never lets a task route
 escape its activated pool (candidates are pool-bound — failing routes exhaust
 rather than leak), and stacked pool/caller budget caps deny with 402 before
-dispatch. Step 4's runtime scope is complete; shadow operation (step 5) and
-automatic weekly activation (step 6) remain.
+dispatch. Step 4's runtime scope is complete; step 5 (shadow operation) is
+implemented and step 6's scheduling is in place.
+
+Step 5 shadow comparison is implemented: `arouter rank shadow --config
+<cfg> input.json…` is a read-only migration gate (`src/ops/rank_shadow.rs`).
+For each proposed route it reports the task pick vs the legacy pick —
+`Registry::attempt_list` for a whole-ladder request on the route's pool,
+i.e. the static preference order a legacy client hits today (live
+quota/health dynamics are not offline-replayable and are stated as such)
+— with agreement, the task pick's position in the legacy order, the
+full legacy order, workload cost delta (only when the legacy pick is
+also a ranked candidate — costs are never invented), per-candidate
+refusal diagnostics from the input evidence, and coverage (offerings
+with evidence vs all mapped offerings). Churn entries (changed/added/
+removed) compare the proposed snapshots against the active
+`rankings.auto.json` via `snapshot::diff`. Shadowing never writes:
+the test proves the state dir stays untouched. Enable
+`ranking.task_routes` only after this report looks right.
 
 Step-4 follow-ups are closed: `/status.json` now carries a `task_routes`
 section (enabled flag, rankings file path, per-route id/pool/models, and
