@@ -125,8 +125,8 @@ impl RouteTable {
     /// longer validates or whose offerings no longer resolve (e.g. an
     /// overlay-disabled model) is dropped with a reason — hard
     /// ineligibility takes effect immediately — while unaffected routes
-    /// stay active. Duplicated routes keep the FIRST occurrence and drop
-    /// later ones (deterministic input order).
+    /// stay active. All occurrences of a duplicated route are rejected,
+    /// including invalid snapshots, so input order cannot resolve ambiguity.
     pub fn build_filtering(cfg: &Config, snapshots: &[Snapshot]) -> (Self, Vec<String>) {
         let model_ids = match Self::offering_map(cfg) {
             Ok(map) => map,
@@ -137,17 +137,29 @@ impl RouteTable {
                 )
             }
         };
+        let mut counts = BTreeMap::new();
+        for snapshot in snapshots {
+            *counts
+                .entry((snapshot.rules.use_case, snapshot.rules.policy))
+                .or_insert(0) += 1;
+        }
         let mut routes = BTreeMap::new();
         let mut dropped = Vec::new();
+        for (key, count) in &counts {
+            if *count > 1 {
+                dropped.push(format!(
+                    "ranking: duplicate route {}-{} rejected",
+                    key.0, key.1
+                ));
+            }
+        }
         for snapshot in snapshots {
+            if counts[&(snapshot.rules.use_case, snapshot.rules.policy)] > 1 {
+                continue;
+            }
             match Self::build_one(&model_ids, snapshot) {
                 Ok((key, entry)) => {
-                    if routes.insert(key, entry).is_some() {
-                        dropped.push(format!(
-                            "ranking: duplicate route {}-{} dropped",
-                            key.0, key.1
-                        ));
-                    }
+                    routes.insert(key, entry);
                 }
                 Err(e) => dropped.push(format!(
                     "ranking: route {}-{} dropped: {}",
@@ -320,6 +332,38 @@ output_per_mtok = 2.0
         let mut orphan = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
         orphan.selection.candidates[0].offering_id = r#"["p","ghost","x"]"#.into();
         assert!(RouteTable::build(&cfg, &[orphan]).is_err());
+    }
+
+    #[test]
+    fn filtering_rejects_all_duplicate_routes_independent_of_order() {
+        let cfg = config();
+        let best = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        let cheap = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Cheap);
+        for invalid_duplicate in [false, true] {
+            let mut duplicate = best.clone();
+            duplicate.selection.candidates.reverse();
+            if invalid_duplicate {
+                duplicate.scoring_version = "unsupported".into();
+            }
+            for reverse in [false, true] {
+                let mut snapshots = vec![best.clone(), duplicate.clone(), cheap.clone()];
+                if reverse {
+                    snapshots.reverse();
+                }
+                let (table, errors) = RouteTable::build_filtering(&cfg, &snapshots);
+                assert!(table
+                    .resolve(&TaskRoute::parse("arouter-coding-best").unwrap())
+                    .is_none());
+                assert!(table
+                    .resolve(&TaskRoute::parse("arouter-coding-cheap").unwrap())
+                    .is_some());
+                assert_eq!(table.routes().count(), 1);
+                assert_eq!(
+                    errors,
+                    vec!["ranking: duplicate route coding-best rejected"]
+                );
+            }
+        }
     }
 
     #[test]
