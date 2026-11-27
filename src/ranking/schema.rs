@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 /// Task use cases (plan §Classification). A model can perform well in
 /// several and hold evidence for each. Use cases are independent of
 /// pools, capabilities (eligibility), and selection policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UseCase {
     /// Everyday assistance and instruction following.
@@ -98,7 +98,7 @@ impl std::fmt::Display for UseCase {
 /// written ahead of activation, but task routes do not expose it until
 /// representative task latency telemetry exists (implementation sequence
 /// step 7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SelectionPolicy {
     Cheap,

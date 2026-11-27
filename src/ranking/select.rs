@@ -115,7 +115,10 @@ fn eligible(
     })
 }
 
-pub fn select(candidates: &[Candidate<'_>], rules: &SelectionRules) -> Result<Selection, String> {
+/// Rule sanity independent of the candidate set. Shared by `select` and
+/// snapshot activation so a loaded snapshot can never bypass a rule the
+/// selection engine would have rejected.
+pub fn validate_rules(rules: &SelectionRules) -> Result<(), String> {
     if rules.pool != Pool::Ondemand {
         return Err(
             "quota/local policy selection requires quota/residency tie-break integration".into(),
@@ -144,6 +147,11 @@ pub fn select(candidates: &[Candidate<'_>], rules: &SelectionRules) -> Result<Se
     {
         return Err("invalid selection rules".into());
     }
+    Ok(())
+}
+
+pub fn select(candidates: &[Candidate<'_>], rules: &SelectionRules) -> Result<Selection, String> {
+    validate_rules(rules)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut result = Selection {
         candidates: Vec::new(),

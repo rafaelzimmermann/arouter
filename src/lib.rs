@@ -34,6 +34,7 @@ pub mod routing {
 
 /// Offline ranking contracts; not used by the serving selection path yet.
 pub mod ranking {
+    pub mod activation;
     pub mod catalog;
     pub mod compute;
     pub mod evidence;

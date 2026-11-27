@@ -469,6 +469,19 @@ deserialization, and rejection; an e2e test covers web creation validation,
 scope round-trip, and that task-route ids still fail closed (400 unknown grade)
 until runtime routing lands.
 
+`src/ranking/activation.rs` resolves activated snapshots to registry model ids
+(`RouteTable`): routes are keyed by (use case, policy), carry the snapshot's
+pool and policy-ordered `[[models]]` ids, and resolve through the explicit
+`[[ranking.models]]` identity mappings (`from_config_with_refs`) — never name
+matching. Activation re-validates rules (`select::validate_rules`, shared with
+selection so a loaded snapshot cannot bypass a rule the engine would reject)
+and rejects version mismatches, duplicate routes, and unresolvable candidates
+whole-table (fail closed). `arouter-top-model` resolves through the general/best
+entry. Unit tests cover policy ordering (best vs cheap), alias resolution,
+unknown routes, duplicates, stale versions, orphan offerings, and
+security/invalid-rule rejection. Runtime loading, `handle_chat` wiring, and
+`/v1/models` listing are the next increment.
+
 ## Validation and acceptance
 
 - Identical normalized inputs and scoring versions produce identical rankings.

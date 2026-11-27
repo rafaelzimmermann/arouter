@@ -110,9 +110,13 @@ pub fn from_discovered(
     })
 }
 
-/// Build offline records only for explicitly mapped config models. Legacy
-/// cost defaults are deliberately not imported as evidence of free pricing.
-pub fn from_config(cfg: &crate::config::Config) -> Result<Vec<ProviderOffering>, String> {
+/// Build offline records only for explicitly mapped config models, each
+/// paired with its registry model id (`[[models]].id`) so activation can
+/// resolve offering identities back to serving models. Legacy cost
+/// defaults are deliberately not imported as evidence of free pricing.
+pub fn from_config_with_refs(
+    cfg: &crate::config::Config,
+) -> Result<Vec<(ProviderOffering, String)>, String> {
     cfg.validate()?;
     cfg.ranking
         .models
@@ -129,31 +133,42 @@ pub fn from_config(cfg: &crate::config::Config) -> Result<Vec<ProviderOffering>,
                 ..Pricing::unknown()
             };
             pricing.validate()?;
-            Ok(ProviderOffering {
-                variant: ModelVariant {
-                    canonical_id: mapping.canonical_id.clone(),
-                    revision: mapping.revision.clone(),
-                    reasoning_effort: mapping.reasoning_effort.clone(),
-                    quantization: mapping.quantization.clone(),
-                    context_tokens: model.context,
-                    evaluation_setup: Some(mapping.evaluation_setup.clone()),
+            Ok((
+                ProviderOffering {
+                    variant: ModelVariant {
+                        canonical_id: mapping.canonical_id.clone(),
+                        revision: mapping.revision.clone(),
+                        reasoning_effort: mapping.reasoning_effort.clone(),
+                        quantization: mapping.quantization.clone(),
+                        context_tokens: model.context,
+                        evaluation_setup: Some(mapping.evaluation_setup.clone()),
+                    },
+                    provider: model.id.split('/').next().unwrap_or(&model.id).into(),
+                    account: mapping.account_ref.clone(),
+                    upstream_id: model.upstream_name().into(),
+                    wire: model.wire_kind(),
+                    pricing,
+                    // Only explicit declarations; no name heuristic in ranking metadata.
+                    capabilities: OfferingCapabilities::from_legacy(&model.capabilities)?,
+                    pools: model
+                        .pool
+                        .iter()
+                        .map(|p| p.parse())
+                        .collect::<Result<_, _>>()?,
+                    profiles: model.profiles.clone(),
                 },
-                provider: model.id.split('/').next().unwrap_or(&model.id).into(),
-                account: mapping.account_ref.clone(),
-                upstream_id: model.upstream_name().into(),
-                wire: model.wire_kind(),
-                pricing,
-                // Only explicit declarations; no name heuristic in ranking metadata.
-                capabilities: OfferingCapabilities::from_legacy(&model.capabilities)?,
-                pools: model
-                    .pool
-                    .iter()
-                    .map(|p| p.parse())
-                    .collect::<Result<_, _>>()?,
-                profiles: model.profiles.clone(),
-            })
+                mapping.model_id.clone(),
+            ))
         })
         .collect()
+}
+
+/// Offerings only (see [`from_config_with_refs`]).
+pub fn from_config(cfg: &crate::config::Config) -> Result<Vec<ProviderOffering>, String> {
+    Ok(from_config_with_refs(cfg)?
+        .into_iter()
+        .map(|(o, _)| o)
+        .collect())
 }
 
 #[cfg(test)]

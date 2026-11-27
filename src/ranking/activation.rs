@@ -1,0 +1,285 @@
+//! Resolve activated ranking snapshots to registry model ids. Pure lookup:
+//! scopes, health, quota, context, capabilities, and budget filtering stay
+//! in the request path, exactly like grade routing. A route's candidate
+//! order is the snapshot's policy order; the table never widens access —
+//! unknown offerings, version mismatches, and duplicate routes fail closed.
+use super::schema::{SelectionPolicy, TaskRoute, UseCase};
+use super::select::validate_rules;
+use super::snapshot::{Snapshot, SCHEMA_VERSION, SCORING_VERSION};
+use crate::config::{Config, Pool};
+use std::collections::BTreeMap;
+
+/// One activated route: the pool it selects within plus the ordered
+/// model ids (config `[[models]]` ids, in snapshot policy order).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteEntry {
+    pub pool: Pool,
+    pub model_ids: Vec<String>,
+}
+
+/// Activated routes keyed by (use case, policy). Built only from validated
+/// snapshots whose offering ids resolve through the config identity
+/// mappings (`[[ranking.models]]`) — no name-based matching.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RouteTable {
+    routes: BTreeMap<(UseCase, SelectionPolicy), RouteEntry>,
+}
+
+impl RouteTable {
+    /// `cfg` supplies the offering identity mappings; each snapshot must be
+    /// a selection the current scoring versions would still accept, and
+    /// every ranked candidate must resolve to exactly one configured model.
+    /// Unresolvable or duplicate references reject the whole table: a
+    /// partial activation could route on stale or wrong identity data.
+    pub fn build(cfg: &Config, snapshots: &[Snapshot]) -> Result<Self, String> {
+        let mut model_ids = BTreeMap::new();
+        for (offering, model_id) in super::provider::from_config_with_refs(cfg)? {
+            if model_ids.insert(offering.id(), model_id).is_some() {
+                return Err("duplicate offering identity in config mappings".into());
+            }
+        }
+        let mut routes = BTreeMap::new();
+        for snapshot in snapshots {
+            if snapshot.schema_version != SCHEMA_VERSION
+                || snapshot.scoring_version != SCORING_VERSION
+            {
+                return Err("snapshot schema or scoring version mismatch".into());
+            }
+            let key = (snapshot.rules.use_case, snapshot.rules.policy);
+            validate_rules(&snapshot.rules)?;
+            if routes.contains_key(&key) {
+                return Err(format!(
+                    "duplicate activated route {}-{}",
+                    snapshot.rules.use_case, snapshot.rules.policy
+                ));
+            }
+            let mut resolved = Vec::new();
+            for candidate in &snapshot.selection.candidates {
+                let model_id = model_ids.get(&candidate.offering_id).ok_or_else(|| {
+                    "snapshot candidate does not resolve to a configured offering".to_string()
+                })?;
+                resolved.push(model_id.clone());
+            }
+            if resolved
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != resolved.len()
+            {
+                return Err("snapshot resolves duplicate model ids".into());
+            }
+            routes.insert(
+                key,
+                RouteEntry {
+                    pool: snapshot.rules.pool,
+                    model_ids: resolved,
+                },
+            );
+        }
+        Ok(Self { routes })
+    }
+
+    /// Ordered model ids for a task route, or `None` when no activated
+    /// snapshot covers it (the caller fails closed, like unknown grades).
+    /// An empty entry is a valid activated-but-exhausted route.
+    pub fn resolve(&self, route: &TaskRoute) -> Option<&RouteEntry> {
+        self.routes.get(&(route.use_case, route.policy))
+    }
+
+    /// Activated routes (for `/v1/models` listing), deterministic order.
+    pub fn routes(&self) -> impl Iterator<Item = (&(UseCase, SelectionPolicy), &RouteEntry)> {
+        self.routes.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ranking::compute::TaskUsage;
+    use crate::ranking::schema::*;
+    use crate::ranking::select::{select, Candidate, SelectionRules};
+    use std::collections::BTreeMap;
+
+    fn config() -> Config {
+        toml::from_str(
+            r#"
+[[models]]
+id = "p/alpha"
+grade = "A"
+pool = ["ondemand"]
+base_url = "https://example.test/v1"
+
+[[models]]
+id = "p/beta"
+grade = "A"
+pool = ["ondemand"]
+base_url = "https://example.test/v1"
+
+[[ranking.models]]
+model_id = "p/alpha"
+canonical_id = "canon/alpha"
+account_ref = "acct-1"
+evaluation_setup = "setup-v1"
+input_per_mtok = 2.0
+output_per_mtok = 4.0
+
+[[ranking.models]]
+model_id = "p/beta"
+canonical_id = "canon/beta"
+account_ref = "acct-1"
+evaluation_setup = "setup-v1"
+input_per_mtok = 1.0
+output_per_mtok = 2.0
+"#,
+        )
+        .unwrap()
+    }
+
+    fn snapshot(cfg: &Config, use_case: UseCase, policy: SelectionPolicy) -> Snapshot {
+        let offerings = super::super::provider::from_config(cfg).unwrap();
+        let usage = TaskUsage {
+            profile_version: "w1".into(),
+            uncached_input_tokens: 1000,
+            cached_input_tokens: 0,
+            output_tokens: 1000,
+            other_units: BTreeMap::new(),
+        };
+        let evidence: Vec<_> = offerings
+            .iter()
+            .zip([90.0, 80.0])
+            .map(|(offering, value)| EvaluationEvidence {
+                subject: EvidenceSubject::for_offering(offering),
+                use_case,
+                source: "suite".into(),
+                source_kind: EvidenceSourceKind::LocalEvaluation,
+                recipe_version: "v1".into(),
+                measurements: Measurements {
+                    quality: Some(Score {
+                        value,
+                        uncertainty: Some(2.0),
+                    }),
+                    samples: 30,
+                    ..Default::default()
+                },
+                coverage: Some(EvidenceCoverage {
+                    evaluated: 30,
+                    required: 30,
+                }),
+                provenance: Some(EvidenceProvenance {
+                    source_revision: "r1".into(),
+                    artifact_ref: "art-1".into(),
+                    raw_results: vec![],
+                }),
+                observed_at_unix: 100,
+                confidence: Confidence::High,
+            })
+            .collect();
+        let rules = SelectionRules {
+            use_case,
+            policy,
+            pool: Pool::Ondemand,
+            source: "suite".into(),
+            recipe_version: "v1".into(),
+            workload_version: "w1".into(),
+            now: 105,
+            max_evidence_age_secs: 60,
+            max_price_age_secs: 60,
+            min_samples: 10,
+            quality_floor: 50.0,
+            quality_gap: 5.0,
+            max_task_usd: 1.0,
+        };
+        let candidates: Vec<_> = offerings
+            .iter()
+            .zip(&evidence)
+            .map(|(offering, evidence)| Candidate {
+                offering,
+                evidence,
+                usage: &usage,
+            })
+            .collect();
+        Snapshot::build(&candidates, &rules).unwrap()
+    }
+
+    #[test]
+    fn resolves_policy_order_and_fails_closed() {
+        let cfg = config();
+        let best = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        let cheap = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Cheap);
+        let table = RouteTable::build(&cfg, &[best.clone(), cheap]).unwrap();
+        // best: quality order alpha(88) > beta(78); cheap: price order beta < alpha
+        let entry = table
+            .resolve(&TaskRoute::parse("arouter-coding-best").unwrap())
+            .unwrap();
+        assert_eq!(entry.model_ids, vec!["p/alpha", "p/beta"]);
+        assert_eq!(entry.pool, Pool::Ondemand);
+        let entry = table
+            .resolve(&TaskRoute::parse("arouter-coding-cheap").unwrap())
+            .unwrap();
+        assert_eq!(entry.model_ids, vec!["p/beta", "p/alpha"]);
+        // top-model alias resolves through general/best? no general snapshot → unknown
+        assert!(table
+            .resolve(&TaskRoute::parse("arouter-top-model").unwrap())
+            .is_none());
+        assert!(table
+            .resolve(&TaskRoute::parse("arouter-reasoning-best").unwrap())
+            .is_none());
+        assert_eq!(table.routes().count(), 2);
+
+        // duplicate route rejected
+        let again = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        assert!(RouteTable::build(&cfg, &[best, again]).is_err());
+        // version mismatch rejected
+        let mut stale = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        stale.scoring_version = "old".into();
+        assert!(RouteTable::build(&cfg, &[stale]).is_err());
+        // unresolvable candidate rejected (offering not in config mappings)
+        let mut orphan = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        orphan.selection.candidates[0].offering_id = r#"["p","ghost","x"]"#.into();
+        assert!(RouteTable::build(&cfg, &[orphan]).is_err());
+    }
+
+    #[test]
+    fn security_and_invalid_rule_snapshots_reject_activation() {
+        let cfg = config();
+        // build a snapshot whose rules validation would now fail: security
+        // use case cannot pass validate_rules, so hand-modify a valid one
+        let mut sec = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        sec.rules.use_case = UseCase::SecurityInvestigation;
+        assert!(RouteTable::build(&cfg, &[sec]).is_err());
+        let mut stale_rules = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        stale_rules.rules.max_evidence_age_secs = 0; // still valid rules
+        assert!(RouteTable::build(&cfg, &[stale_rules]).is_ok());
+        let mut empty = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        empty.selection.candidates.clear(); // activated-but-exhausted is fine
+        let table = RouteTable::build(&cfg, &[empty]).unwrap();
+        assert_eq!(
+            table
+                .resolve(&TaskRoute::parse("arouter-coding-best").unwrap())
+                .unwrap()
+                .model_ids,
+            Vec::<String>::new()
+        );
+        // select() still produces the same rejections as validate_rules
+        let rules = SelectionRules {
+            use_case: UseCase::SecurityInvestigation,
+            policy: SelectionPolicy::Best,
+            pool: Pool::Ondemand,
+            source: "s".into(),
+            recipe_version: "v".into(),
+            workload_version: "w".into(),
+            now: 1,
+            max_evidence_age_secs: 1,
+            max_price_age_secs: 1,
+            min_samples: 1,
+            quality_floor: 0.0,
+            quality_gap: 1.0,
+            max_task_usd: 1.0,
+        };
+        assert!(select(&[], &rules).is_err());
+    }
+}
