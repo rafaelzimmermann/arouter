@@ -42,6 +42,7 @@ pub mod ranking {
     pub mod schema;
     pub mod select;
     pub mod snapshot;
+    mod usage_units;
 }
 
 /// Dynamic routing state: quota windows, quota engine, health breaker,
@@ -83,6 +84,7 @@ pub mod ops {
     pub mod doctor;
     pub mod init;
     pub mod overlay;
+    pub mod rank;
 }
 
 // Compatibility re-exports: the layer map above is canonical, while these

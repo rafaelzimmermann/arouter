@@ -399,9 +399,26 @@ cannot be compared. JSON integration tests cover round-trips, permutation-stable
 IDs, budget removals, and evidence-driven exhaustion.
 
 These snapshots are offline diagnostic records, not validated activation inputs:
-there is no publication, CLI, import trust validation, or runtime swap. Hashes are
+there is no publication, snapshot import trust validation, or runtime swap. Hashes are
 not signatures. Uncertainty methodology and richer explanations remain
 unimplemented; serving is still unchanged.
+
+Offline CLI commands now consume normalized JSON input bundles (maximum 16 MiB):
+
+```text
+arouter rank build input.json
+arouter rank explain input.json
+arouter rank diff old-input.json new-input.json
+```
+
+All output goes to stdout; commands do not fetch providers, write snapshots, or
+activate routes. Diff recomputes both bundles rather than trusting imported
+snapshots. Inputs have `schema_version = 1`, `rules` matching `SelectionRules`,
+and `candidates` containing `offering`, `evidence`, and `usage` records. Usage
+`other_units` is an array of `{label, unit, quantity}` objects; duplicates are
+rejected. Empty eligible sets produce successful diagnostic output, not fallback.
+Input validation errors exit nonzero. CLI integration tests cover deterministic
+output, empty/exhausted input, explain/diff, invalid schema/JSON, and no writes.
 The legacy discovery bridge still consumes existing normalized prices; the new
 catalog intake independently validates raw provider rates. Unit fixtures cover
 units, unknown and zero prices, malformed rates, unsupported tiers, malformed

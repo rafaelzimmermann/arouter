@@ -1,6 +1,6 @@
 //! Pure offline scoring and task-cost estimation. No provider I/O, routing,
 //! currency conversion, or eligibility relaxation.
-use super::schema::Pricing;
+use super::{schema::Pricing, usage_units};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -46,12 +46,14 @@ impl QualityRecipe {
 /// Disjoint billable usage under a versioned workload profile. Output tokens
 /// include reasoning tokens when billed as output; never add them again.
 /// Non-token units are keyed by the quote's (label, unit), without conversion.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskUsage {
     pub profile_version: String,
     pub uncached_input_tokens: u64,
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(with = "usage_units")]
     pub other_units: BTreeMap<(String, String), f64>,
 }
 

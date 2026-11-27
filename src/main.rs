@@ -33,6 +33,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Offline ranking diagnostics; stdout only, never activates serving state
+    Rank {
+        #[command(subcommand)]
+        command: RankCommand,
+    },
     /// Run the proxy daemon (default when no subcommand is given)
     Serve {
         /// Config path (default ~/.config/arouter/config.toml or $AROUTER_CONFIG)
@@ -104,6 +109,19 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum RankCommand {
+    /// Build a snapshot from a normalized JSON evaluation bundle
+    Build { input: PathBuf },
+    /// Explain selections and exclusions by recomputing a bundle
+    Explain { input: PathBuf },
+    /// Compare snapshots recomputed from two validated input bundles
+    Diff {
+        old_input: PathBuf,
+        new_input: PathBuf,
+    },
+}
+
 /// host[:port] → http://host:port/status.json (http scheme optional)
 fn normalize_url(u: &str) -> String {
     let u = u.trim_start_matches("http://");
@@ -125,6 +143,31 @@ async fn main() -> anyhow::Result<()> {
         })
     };
     match cmd {
+        Command::Rank { command } => {
+            let build =
+                |path: &std::path::Path| -> anyhow::Result<arouter::ranking::snapshot::Snapshot> {
+                    arouter::ops::rank::load(path)?
+                        .build()
+                        .map_err(anyhow::Error::msg)
+                };
+            let output = match command {
+                RankCommand::Build { input } => serde_json::to_value(build(&input)?)?,
+                RankCommand::Explain { input } => {
+                    let snapshot = build(&input)?;
+                    serde_json::json!({"snapshot_id": snapshot.id().map_err(anyhow::Error::msg)?,
+                        "rules": snapshot.rules, "evidence": snapshot.evidence, "selection": snapshot.selection})
+                }
+                RankCommand::Diff {
+                    old_input,
+                    new_input,
+                } => serde_json::to_value(
+                    arouter::ranking::snapshot::diff(&build(&old_input)?, &build(&new_input)?)
+                        .map_err(anyhow::Error::msg)?,
+                )?,
+            };
+            println!("{}", serde_json::to_string_pretty(&output)?);
+            Ok(())
+        }
         Command::Serve { config, bind } => serve(config.as_deref(), bind).await,
         Command::Monitor { url, config } => {
             let url = match url {
