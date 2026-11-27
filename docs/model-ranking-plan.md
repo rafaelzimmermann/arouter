@@ -432,6 +432,21 @@ and other billable pricing is deliberately unsupported, not silently flattened.
 No ranking CLI, scoring, snapshot publication, or task-route dispatch is enabled
 yet.
 
+Step 3 has started in `src/ranking/security.rs`: aggregation of reviewed
+security-investigation fixture results. Full and partial (rubric-credit) answers,
+refusals, incorrect answers, and four separate operational-failure classes are
+distinct labels. Refusals and incorrect answers receive zero task credit; refusal
+and useful-completion rates share the answered denominator and are `None` when
+nothing was answered. Operational failures and missing tasks make the suite
+incomplete instead of becoming zero-quality tasks, so unavailable evidence never
+looks like favorable scoring. Every result requires a matching rubric version
+and a nonblank reviewer reference; duplicate/unknown task IDs and invalid partial
+credit are rejected. `tests/fixtures/security-investigation-draft.json` is a
+four-task draft suite explicitly marked `draft-pending-human-review`; its rubrics
+are indicative, and no real model evaluation has been run. Security routing stays
+disabled: `select.rs` still refuses the security-investigation use case, and
+these summaries are not yet converted into ranking evidence.
+
 ## Validation and acceptance
 
 - Identical normalized inputs and scoring versions produce identical rankings.

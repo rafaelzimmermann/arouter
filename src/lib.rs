@@ -40,6 +40,7 @@ pub mod ranking {
     pub mod openai;
     pub mod provider;
     pub mod schema;
+    pub mod security;
     pub mod select;
     pub mod snapshot;
     mod usage_units;
