@@ -410,21 +410,22 @@ async fn metrics_scrape(State(st): State<AppState>, headers: HeaderMap) -> Respo
             }
         }
     }
-    // Activated task routes (plan §Runtime integration): candidates per
-    // route. Zero for missing routes is implied — the series only exists
-    // for activated routes, mirroring quota window gauges.
-    for ((use_case, policy), entry) in rt.task_routes.routes() {
-        m.gauge_set(
-            metrics::N_TASK_ROUTES,
-            metrics::H_TASK_ROUTES,
-            &[
-                ("use_case", use_case.to_string()),
-                ("policy", policy.to_string()),
-                ("pool", entry.pool.as_str().to_string()),
-            ],
-            entry.model_ids.len() as f64,
-        );
-    }
+    // Replace the snapshot family so removed/disabled routes do not leave
+    // stale candidate counts behind after a runtime reload.
+    m.gauge_replace(
+        metrics::N_TASK_ROUTES,
+        metrics::H_TASK_ROUTES,
+        rt.task_routes.routes().map(|((use_case, policy), entry)| {
+            (
+                vec![
+                    ("use_case", use_case.to_string()),
+                    ("policy", policy.to_string()),
+                    ("pool", entry.pool.as_str().to_string()),
+                ],
+                entry.model_ids.len() as f64,
+            )
+        }),
+    );
     // E3: quota gauges — window pct per provider + staleness.
     let q = st.quota.current();
     for (panel, ps) in &q.providers {

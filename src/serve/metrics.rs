@@ -34,7 +34,7 @@ pub const H_UPTIME: &str = "Seconds since daemon start.";
 pub const H_MODELS: &str = "Models visible per profile/pool/grade.";
 pub const N_TASK_ROUTES: &str = "arouter_task_routes";
 pub const H_TASK_ROUTES: &str =
-    "Activated task-route candidates (use_case, policy, pool labels); 0 when ranking.task_routes is disabled or activation failed.";
+    "Activated task-route candidates by use_case, policy, and pool; absent routes have no series.";
 pub const H_QUOTA_WINDOW: &str = "Quota window utilization percent from aitop snapshots.";
 pub const H_QUOTA_STALE: &str =
     "1 when the provider's quota numbers are the last good ones, not live.";
@@ -205,6 +205,26 @@ impl Metrics {
             series: BTreeMap::new(),
         });
         fam.series.insert(key, value);
+    }
+
+    /// Replace a snapshot-backed gauge family atomically, removing label
+    /// sets that no longer exist. An empty snapshot removes the family.
+    pub fn gauge_replace(
+        &self,
+        name: &'static str,
+        help: &'static str,
+        values: impl IntoIterator<Item = (Vec<(&'static str, String)>, f64)>,
+    ) {
+        let series: BTreeMap<_, _> = values
+            .into_iter()
+            .map(|(labels, value)| (label_str(&labels), value))
+            .collect();
+        let mut inner = self.inner.lock().unwrap();
+        if series.is_empty() {
+            inner.gauges.remove(name);
+        } else {
+            inner.gauges.insert(name, GaugeFamily { help, series });
+        }
     }
 
     pub fn gauge_add(
@@ -516,6 +536,26 @@ impl Drop for InFlightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_route_gauges_removes_obsolete_series() {
+        let metrics = Metrics::new();
+        let sample = |policy: &str, count| (vec![("policy", policy.to_string())], count);
+        metrics.gauge_replace(
+            N_TASK_ROUTES,
+            H_TASK_ROUTES,
+            [sample("best", 2.0), sample("cheap", 1.0)],
+        );
+        assert!(metrics
+            .render()
+            .contains("arouter_task_routes{policy=\"best\"} 2"));
+        metrics.gauge_replace(N_TASK_ROUTES, H_TASK_ROUTES, [sample("cheap", 0.0)]);
+        let rendered = metrics.render();
+        assert!(!rendered.contains("policy=\"best\""));
+        assert!(rendered.contains("arouter_task_routes{policy=\"cheap\"} 0"));
+        metrics.gauge_replace(N_TASK_ROUTES, H_TASK_ROUTES, []);
+        assert!(!metrics.render().contains(N_TASK_ROUTES));
+    }
 
     fn rec(status: &str) -> UsageRecord {
         UsageRecord {
