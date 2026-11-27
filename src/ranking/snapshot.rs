@@ -111,6 +111,10 @@ pub struct CandidateChange {
     pub new_quality: Option<f64>,
     pub old_task_usd: Option<f64>,
     pub new_task_usd: Option<f64>,
+    #[serde(default)]
+    pub old_latency_ms: Option<f64>,
+    #[serde(default)]
+    pub new_latency_ms: Option<f64>,
     pub exclusion: Option<String>,
 }
 
@@ -166,6 +170,8 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<SnapshotDiff, String> {
             new_quality: b.map(|x| x.1.conservative_quality),
             old_task_usd: a.map(|x| x.1.task_usd),
             new_task_usd: b.map(|x| x.1.task_usd),
+            old_latency_ms: a.and_then(|x| x.1.latency_ms),
+            new_latency_ms: b.and_then(|x| x.1.latency_ms),
             exclusion: new
                 .selection
                 .exclusions

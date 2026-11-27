@@ -265,6 +265,45 @@ fn fast_policy_ranks_on_measured_latency_and_excludes_unmeasured() {
     assert_eq!(excluded.len(), 1);
     assert_eq!(excluded[0].1, "latency not measured");
 
+    // A latency-only change must be explained even when policy order,
+    // quality, and cost all stay unchanged.
+    let build = |evidence: &[EvaluationEvidence]| {
+        let candidates: Vec<_> = offerings
+            .iter()
+            .zip(evidence)
+            .map(|(offering, evidence)| Candidate {
+                offering,
+                evidence,
+                usage: &usage,
+            })
+            .collect();
+        arouter::ranking::snapshot::Snapshot::build(&candidates, &rules).unwrap()
+    };
+    let before = build(&evidence);
+    let mut slower = evidence.clone();
+    slower[2].measurements.latency_ms = Some(150.0);
+    let after = build(&slower);
+    let change = arouter::ranking::snapshot::diff(&before, &after).unwrap();
+    assert_eq!(change.candidates.len(), 1);
+    let candidate = &change.candidates[0];
+    assert_eq!(candidate.old_position, candidate.new_position);
+    assert_eq!(candidate.old_quality, candidate.new_quality);
+    assert_eq!(candidate.old_task_usd, candidate.new_task_usd);
+    assert_eq!(candidate.old_latency_ms, Some(100.0));
+    assert_eq!(candidate.new_latency_ms, Some(150.0));
+    let json = serde_json::to_value(&change).unwrap();
+    assert_eq!(json["candidates"][0]["new_latency_ms"], 150.0);
+    slower[2].measurements.latency_ms = None;
+    let removed = arouter::ranking::snapshot::diff(&before, &build(&slower)).unwrap();
+    let removed = removed
+        .candidates
+        .iter()
+        .find(|c| c.offering_id == offerings[2].id())
+        .unwrap();
+    assert_eq!(removed.old_latency_ms, Some(100.0));
+    assert_eq!(removed.new_latency_ms, None);
+    assert_eq!(removed.new_position, None);
+
     // Latency cannot transfer between offerings via a shared variant.
     // The metadata gate rejects it even when variant identity matches.
     let mut shared = evidence.clone();
