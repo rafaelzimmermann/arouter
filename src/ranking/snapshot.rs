@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const SCORING_VERSION: &str = "controlled-lower-bound-v1";
 
 /// One evidence reference per input offering, including excluded candidates.
@@ -33,7 +33,18 @@ pub struct Snapshot {
     pub created_at_unix: u64,
     pub rules: SelectionRules,
     pub evidence: Vec<EvidenceReference>,
+    /// Content references for all candidates, including excluded ones. Retain
+    /// the input bundle separately to resolve these hashes; no secrets copied.
+    pub inputs: Vec<CandidateInputReference>,
     pub selection: Selection,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateInputReference {
+    pub offering_id: String,
+    pub offering_digest: String,
+    pub workload_digest: String,
 }
 
 fn digest<T: Serialize>(value: &T) -> Result<String, String> {
@@ -59,12 +70,24 @@ impl Snapshot {
             })
             .collect::<Result<Vec<_>, String>>()?;
         evidence.sort_by(|a, b| a.offering_id.cmp(&b.offering_id));
+        let mut inputs = candidates
+            .iter()
+            .map(|c| {
+                Ok(CandidateInputReference {
+                    offering_id: c.offering.id(),
+                    offering_digest: digest(c.offering)?,
+                    workload_digest: digest(c.usage)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        inputs.sort_by(|a, b| a.offering_id.cmp(&b.offering_id));
         Ok(Self {
             schema_version: SCHEMA_VERSION,
             scoring_version: SCORING_VERSION.into(),
             created_at_unix: rules.now,
             rules: rules.clone(),
             evidence,
+            inputs,
             selection,
         })
     }
@@ -92,6 +115,7 @@ pub struct CandidateChange {
 pub struct SnapshotDiff {
     pub rules_changed: bool,
     pub evidence_changed: bool,
+    pub inputs_changed: bool,
     pub exclusions_changed: bool,
     pub candidates: Vec<CandidateChange>,
 }
@@ -150,6 +174,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<SnapshotDiff, String> {
     Ok(SnapshotDiff {
         rules_changed: old.rules != new.rules,
         evidence_changed: old.evidence != new.evidence,
+        inputs_changed: old.inputs != new.inputs,
         exclusions_changed: old.selection.exclusions != new.selection.exclusions,
         candidates,
     })

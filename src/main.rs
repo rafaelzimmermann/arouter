@@ -162,7 +162,7 @@ async fn main() -> anyhow::Result<()> {
                 RankCommand::Explain { input } => {
                     let snapshot = build(&input)?;
                     serde_json::json!({"snapshot_id": snapshot.id().map_err(anyhow::Error::msg)?,
-                        "rules": snapshot.rules, "evidence": snapshot.evidence, "selection": snapshot.selection})
+                        "rules": snapshot.rules, "evidence": snapshot.evidence, "inputs": snapshot.inputs, "selection": snapshot.selection})
                 }
                 RankCommand::Diff {
                     old_input,

@@ -168,6 +168,36 @@ fn offline_commands_validate_recompute_and_never_activate() {
     assert_eq!(diff_json["evidence_changed"], true);
     assert_eq!(diff_json["candidates"].as_array().unwrap().len(), 2);
 
+    // Inputs remain traceable even when offsetting price/usage changes leave
+    // the task cost and final ordering identical.
+    let mut offsetting = bundle_old.clone();
+    offsetting["candidates"][0]["offering"]["pricing"]["uncached_input_per_mtok"] = json!(4.0);
+    offsetting["candidates"][0]["usage"]["uncached_input_tokens"] = json!(500);
+    std::fs::write(&input_new, serde_json::to_vec(&offsetting).unwrap()).unwrap();
+    let changed_build = run(&["rank", "build", p_new]);
+    assert!(changed_build.status.success());
+    let changed_snapshot: serde_json::Value =
+        serde_json::from_slice(&changed_build.stdout).unwrap();
+    assert_eq!(snapshot["schema_version"], 2);
+    assert_eq!(snapshot["selection"], changed_snapshot["selection"]);
+    assert_ne!(snapshot["inputs"], changed_snapshot["inputs"]);
+    let offset_diff = run(&["rank", "diff", p_old, p_new]);
+    assert!(offset_diff.status.success());
+    let offset_diff: serde_json::Value = serde_json::from_slice(&offset_diff.stdout).unwrap();
+    assert_eq!(offset_diff["inputs_changed"], true);
+    assert_eq!(offset_diff["evidence_changed"], false);
+    assert_eq!(offset_diff["candidates"], json!([]));
+
+    // Excluded candidates' inputs are traced as well.
+    let mut excluded_change = bundle_old.clone();
+    excluded_change["candidates"][2]["offering"]["pricing"]["output_per_mtok"] = json!(9.0);
+    std::fs::write(&input_new, serde_json::to_vec(&excluded_change).unwrap()).unwrap();
+    let excluded_diff = run(&["rank", "diff", p_old, p_new]);
+    assert!(excluded_diff.status.success());
+    let excluded_diff: serde_json::Value = serde_json::from_slice(&excluded_diff.stdout).unwrap();
+    assert_eq!(excluded_diff["inputs_changed"], true);
+    assert_eq!(excluded_diff["candidates"], json!([]));
+
     // schema_version rejection
     let mut invalid = bundle_old.clone();
     invalid["schema_version"] = json!(99);

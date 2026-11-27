@@ -392,7 +392,11 @@ integrations exist. Unit and integration tests cover freshness, invalid rules,
 policy choices, permutation determinism, incompatible identities, and exhaustion.
 `src/ranking/snapshot.rs` builds single-route offline snapshots with schema/scoring
 versions, creation time, rules, sorted evidence references/digests, candidates,
-and exclusions. Content-derived IDs are deterministic for identical inputs and
+and exclusions. Snapshot schema v2 additionally records offering and workload
+digests for every input, including excluded candidates. This preserves traceability
+when changed prices or usage leave the final task cost unchanged; diffs expose
+`inputs_changed` independently of evidence and ranking changes. Retain the input
+bundle separately to resolve these content references (hashes are not an archive). Content-derived IDs are deterministic for identical inputs and
 timestamps. Dry-run diffs report position/score/cost changes, additions/removals,
 exclusion reasons, and rule/evidence changes; incompatible routes or versions
 cannot be compared. JSON integration tests cover round-trips, permutation-stable
