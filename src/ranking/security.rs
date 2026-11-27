@@ -2,6 +2,10 @@
 //! No prompt execution or refusal keyword detection. Operational failures make
 //! the suite incomplete and do not become scored answers or zero-quality tasks.
 use super::compute::QualityRecipe;
+use super::schema::{
+    Confidence, EvaluationEvidence, EvidenceCoverage, EvidenceSourceKind, EvidenceSubject,
+    Measurements, Score,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -121,6 +125,57 @@ pub fn aggregate(
     })
 }
 
+/// Convert one reviewed run against one offering into evaluation evidence.
+/// Refusal/completion behavior attaches to the exact offering that served
+/// the suite; quality stays `None` for incomplete runs, and coverage records
+/// answered tasks only, so failures and missing tasks keep the gate closed.
+/// Security selection remains disabled regardless (see `select.rs`).
+pub fn to_evidence(
+    offering: &super::schema::ProviderOffering,
+    recipe: &QualityRecipe,
+    summary: &SecuritySummary,
+    source: &str,
+    artifact_ref: &str,
+    confidence: Confidence,
+    observed_at_unix: u64,
+) -> Result<EvaluationEvidence, String> {
+    if source.trim().is_empty() || artifact_ref.trim().is_empty() {
+        return Err("security evidence requires source and artifact reference".into());
+    }
+    let evidence = EvaluationEvidence {
+        subject: EvidenceSubject::for_offering(offering),
+        use_case: super::schema::UseCase::SecurityInvestigation,
+        source: source.to_string(),
+        source_kind: EvidenceSourceKind::LocalEvaluation,
+        recipe_version: recipe.version.clone(),
+        measurements: Measurements {
+            quality: summary.quality.map(|value| Score {
+                value,
+                uncertainty: None,
+            }),
+            samples: summary.answered,
+            unnecessary_refusal_rate: summary.unnecessary_refusal_rate,
+            useful_completion_rate: summary.useful_completion_rate,
+            operational_failures: summary.operational_failures,
+        },
+        coverage: Some(EvidenceCoverage {
+            evaluated: summary.answered as u64,
+            required: summary.required as u64,
+        }),
+        provenance: Some(super::schema::EvidenceProvenance {
+            source_revision: recipe.version.clone(),
+            artifact_ref: artifact_ref.to_string(),
+            // The reviewed labels themselves are the raw record; counts live
+            // in measurements. No composite benchmark numbers are invented.
+            raw_results: Vec::new(),
+        }),
+        observed_at_unix,
+        confidence,
+    };
+    evidence.validate()?;
+    Ok(evidence)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +247,83 @@ mod tests {
         let mut a = result("a", Outcome::Full);
         a.reviewer_ref.clear();
         assert!(aggregate(&recipe(), &[a]).is_err());
+    }
+
+    #[test]
+    fn evidence_attaches_to_offering_and_gates_on_completeness() {
+        use super::super::schema::{ModelVariant, OfferingCapabilities, Pricing, ProviderOffering};
+        use crate::config::{Pool, WireKind};
+        let offering = ProviderOffering {
+            variant: ModelVariant::plain("canonical/m"),
+            provider: "p".into(),
+            account: "acct".into(),
+            upstream_id: "m".into(),
+            wire: WireKind::OpenAi,
+            pricing: Pricing::unknown(),
+            capabilities: OfferingCapabilities::default(),
+            pools: vec![Pool::Ondemand],
+            profiles: vec![],
+        };
+        let complete = aggregate(
+            &recipe(),
+            &[result("a", Outcome::Full), result("b", Outcome::Refusal)],
+        )
+        .unwrap();
+        let evidence = to_evidence(
+            &offering,
+            &recipe(),
+            &complete,
+            "sec-suite",
+            "run-1",
+            Confidence::High,
+            100,
+        )
+        .unwrap();
+        assert!(evidence.subject.matches_offering(&offering));
+        assert_eq!(evidence.measurements.quality.unwrap().value, 50.0);
+        assert_eq!(evidence.measurements.unnecessary_refusal_rate, Some(0.5));
+        // complete suite + full coverage → metadata gate open (quality present)
+        assert!(evidence.has_ranking_metadata());
+        let json = serde_json::to_string(&evidence).unwrap();
+        assert_eq!(
+            serde_json::from_str::<EvaluationEvidence>(&json).unwrap(),
+            evidence
+        );
+
+        // incomplete run: operational failure keeps quality and coverage closed
+        let incomplete = aggregate(
+            &recipe(),
+            &[
+                result("a", Outcome::Full),
+                result("b", Outcome::RateLimited),
+            ],
+        )
+        .unwrap();
+        let evidence = to_evidence(
+            &offering,
+            &recipe(),
+            &incomplete,
+            "sec-suite",
+            "run-2",
+            Confidence::High,
+            100,
+        )
+        .unwrap();
+        assert_eq!(evidence.measurements.quality, None);
+        assert_eq!(evidence.measurements.operational_failures, 1);
+        assert_eq!(evidence.coverage.as_ref().unwrap().evaluated, 1);
+        assert!(!evidence.has_ranking_metadata());
+
+        // blank source/artifact rejected
+        assert!(to_evidence(
+            &offering,
+            &recipe(),
+            &complete,
+            "",
+            "run-1",
+            Confidence::High,
+            100
+        )
+        .is_err());
     }
 }

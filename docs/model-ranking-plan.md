@@ -447,6 +447,16 @@ are indicative, and no real model evaluation has been run. Security routing stay
 disabled: `select.rs` still refuses the security-investigation use case, and
 these summaries are not yet converted into ranking evidence.
 
+`security::to_evidence` now converts a reviewed run into offering-bound
+evaluation evidence: refusal/completion measurements and coverage attach to the
+exact serving offering, complete runs carry the weighted quality score, and
+incomplete runs (operational failures or missing tasks) leave quality `None` and
+coverage short, keeping the metadata gate closed. Blank source or artifact
+references are rejected. Unit and integration tests bind converted evidence to
+a config-mapped offering, round-trip it through JSON, and prove selection still
+refuses the security use case even with complete, metadata-gated evidence —
+threshold calibration and uncertainty methodology precede any enablement.
+
 ## Validation and acceptance
 
 - Identical normalized inputs and scoring versions produce identical rankings.
