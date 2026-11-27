@@ -68,6 +68,13 @@ impl RouteTable {
         validate_rules(&snapshot.rules)?;
         let mut resolved = Vec::new();
         for candidate in &snapshot.selection.candidates {
+            if snapshot.rules.policy == SelectionPolicy::Fast
+                && !candidate
+                    .latency_ms
+                    .is_some_and(|ms| ms.is_finite() && ms >= 0.0)
+            {
+                return Err("fast snapshot candidate requires finite nonnegative latency".into());
+            }
             let model_id = model_ids.get(&candidate.offering_id).ok_or_else(|| {
                 "snapshot candidate does not resolve to a configured offering".to_string()
             })?;
@@ -364,6 +371,37 @@ output_per_mtok = 2.0
                 );
             }
         }
+    }
+
+    #[test]
+    fn fast_activation_rejects_missing_or_invalid_latency() {
+        let cfg = config();
+        let mut fast = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        fast.rules.policy = SelectionPolicy::Fast;
+        for candidate in &mut fast.selection.candidates {
+            candidate.latency_ms = Some(100.0);
+        }
+        assert!(RouteTable::build(&cfg, &[fast.clone()]).is_ok());
+        let cheap = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Cheap);
+        for latency in [None, Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            let mut invalid = fast.clone();
+            invalid.selection.candidates[0].latency_ms = latency;
+            assert!(RouteTable::build(&cfg, &[invalid.clone()]).is_err());
+            let (table, errors) = RouteTable::build_filtering(&cfg, &[invalid, cheap.clone()]);
+            assert!(table
+                .resolve(&TaskRoute::parse("arouter-coding-fast").unwrap())
+                .is_none());
+            assert!(table
+                .resolve(&TaskRoute::parse("arouter-coding-cheap").unwrap())
+                .is_some());
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("requires finite nonnegative latency"));
+        }
+        fast.selection.candidates.clear();
+        assert!(
+            RouteTable::build(&cfg, &[fast]).is_ok(),
+            "empty routes remain exhausted"
+        );
     }
 
     #[test]
