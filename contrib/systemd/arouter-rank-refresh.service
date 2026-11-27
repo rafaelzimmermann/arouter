@@ -1,0 +1,23 @@
+[Unit]
+Description=arouter weekly ranking refresh (validate + atomically publish rankings.auto.json)
+Documentation=file:///usr/share/doc/arouter/model-ranking-plan.md
+# publication only — a failure must never touch the running daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Input bundles are produced by the evaluation pipeline into this
+# directory (one validated JSON bundle per route, newest week wins).
+# The single-run lock (ranking.lock) plus systemd's own serialization
+# guarantee no overlapping runs.
+ExecStart=/usr/bin/docker compose --project-directory /home/spike/srv/arouter exec -T arouter \
+  arouter rank apply \
+  --config /etc/arouter/config.toml \
+  /var/lib/arouter/rank-inputs/coding-best.json \
+  /var/lib/arouter/rank-inputs/hard-tasks-best.json
+# a failed or crashed run leaves the previous rankings file intact:
+# no cleanup, no retries that could race a manual apply or rollback
+Restart=no
+# hard stop so a wedged job cannot hold the ranking lock indefinitely
+TimeoutStartSec=30min

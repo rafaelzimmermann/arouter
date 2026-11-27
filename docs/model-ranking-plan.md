@@ -194,7 +194,16 @@ source access and licensing must be established before enabling a feed.
 
 ## Weekly refresh and activation
 
-Proposed commands, not existing CLI interfaces:
+Implemented commands (`arouter rank …`): `build`, `explain` (input bundle),
+`diff`, `apply` (validate + atomically publish), and `rollback
+<snapshot-id>…` (restore from `ranking-history/` after revalidating against
+the CURRENT config — access and pricing checks still apply, so a rollback
+restores ranking data, never permissions; tampered history files whose
+digest does not match their id are rejected). Still proposed, not yet
+implemented: a `refresh` command that automates steps 1–5 below
+(discovery, price refresh, bounded evaluation runs) as one pipeline —
+today those steps are the operator pipeline that produces the input
+bundles `apply` consumes.
 
 ```text
 arouter rank refresh --dry-run
@@ -203,8 +212,15 @@ arouter rank explain arouter-security-investigation-balanced
 arouter rank rollback <snapshot-id>
 ```
 
-Run refresh weekly with a systemd timer, persistent missed-run catch-up, and a
-single-run lock. A schedule failure must never interrupt serving.
+Run refresh weekly with a systemd timer (example units in
+`contrib/systemd/` — `Persistent=true` gives missed-run catch-up,
+`RandomizedDelaySec` spreads load), and a single-run lock: `apply` and
+`rollback` take a non-blocking exclusive flock on
+`{state_dir}/ranking.lock` (holder pid recorded for diagnostics; the OS
+releases it if the holder dies, so a crashed job never wedges the
+schedule). A schedule failure must never interrupt serving — a failed
+run leaves the previous rankings file intact and never signals the
+daemon.
 
 1. Discover offerings on configured providers and refresh metadata and prices.
 2. Import evaluation evidence and resolve exact identities.
@@ -522,8 +538,11 @@ the 50 newest), then the rankings file atomically (tmp + fsync + rename,
 the previous rankings file untouched. The daemon activates the file on its
 next reload and only serves routes when `ranking.task_routes = true`.
 Unit and CLI integration tests cover atomic publication, duplicate/invalid
-aborts, no temp-file residue, and history bounding. Automatic weekly
-scheduling (timer, lock, catch-up) remains step-6 work.
+aborts, no temp-file residue, and history bounding. The single-run lock
+and the systemd timer units (with persistent missed-run catch-up) close
+the remaining step-6 scheduling work; automating the evaluation pipeline
+itself (`rank refresh`, steps 1–5) remains open until evaluation
+execution exists outside the operator's manual flow.
 
 ## Validation and acceptance
 

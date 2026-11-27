@@ -1,0 +1,14 @@
+[Unit]
+Description=Run arouter ranking refresh weekly (with missed-run catch-up)
+
+[Timer]
+OnCalendar=Mon *-*-* 04:00:00
+# fire once on the next boot if a scheduled run was missed (host down)
+Persistent=true
+# spread load across machines running the same schedule
+RandomizedDelaySec=30min
+# never run twice in the same week even after catch-up + drift
+Unit=arouter-rank-refresh.service
+
+[Install]
+WantedBy=timers.target

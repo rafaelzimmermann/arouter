@@ -38,6 +38,7 @@ pub mod ranking {
     pub mod catalog;
     pub mod compute;
     pub mod evidence;
+    pub mod lock;
     pub mod openai;
     pub mod provider;
     pub mod publish;

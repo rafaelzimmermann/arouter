@@ -386,3 +386,221 @@ fn rank_apply_publishes_atomically_and_keeps_bounded_history() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn rank_rollback_restores_history_and_revalidates_against_current_config() {
+    let dir = std::env::temp_dir().join(format!("arouter-rank-rollback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // full config: model + identity mapping so rollback can revalidate
+    // the restored snapshot against CURRENT config (not just its own rules)
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[server]\nstate_dir = {:?}\n\n\
+             [[models]]\nid = \"p/m\"\ngrade = \"A\"\n\
+             pool = [\"ondemand\"]\nbase_url = \"http://127.0.0.1:1/v1\"\n\
+             context = 128000\n\n\
+             [[ranking.models]]\nmodel_id = \"p/m\"\n\
+             canonical_id = \"canon/m\"\naccount_ref = \"acct-1\"\n\
+             evaluation_setup = \"setup-v1\"\n",
+            dir.join("state")
+        ),
+    )
+    .unwrap();
+    let state = dir.join("state");
+
+    let bundle = |use_case: &str, quality: f64| {
+        let offering = json!({
+            "variant": {"canonical_id": "canon/m", "revision": null, "reasoning_effort": null,
+                "quantization": null, "context_tokens": 128000, "evaluation_setup": "setup-v1"},
+            "provider": "p", "account": "acct-1", "upstream_id": "m", "wire": "openai",
+            "pricing": {"currency": "USD", "uncached_input_per_mtok": 2.0,
+                "cached_input_per_mtok": null, "output_per_mtok": 4.0,
+                "other_billable": [], "observed_at_unix": null},
+            "capabilities": {"vision": "unknown", "reasoning": "unknown",
+                "tools": "unknown", "structured_output": "unknown"},
+            "pools": ["ondemand"], "profiles": []
+        });
+        let variant_key = arouter::ranking::schema::ModelVariant {
+            canonical_id: "canon/m".into(),
+            context_tokens: Some(128000),
+            evaluation_setup: Some("setup-v1".into()),
+            ..Default::default()
+        }
+        .key();
+        json!({
+            "schema_version": 1,
+            "rules": {
+                "use_case": use_case, "policy": "best", "pool": "ondemand", "source": "suite",
+                "recipe_version": "v1", "workload_version": "w1", "now": 100,
+                "max_evidence_age_secs": 60, "max_price_age_secs": 60, "min_samples": 10,
+                "quality_floor": 50.0, "quality_gap": 5.0, "max_task_usd": 1.0
+            },
+            "candidates": [{
+                "offering": offering,
+                "evidence": {
+                    "subject": {"Offering": {"offering_id": serde_json::to_string(&("p", "acct-1", "m")).unwrap(), "variant_key": variant_key}},
+                    "use_case": use_case, "source": "suite", "source_kind": "local-evaluation",
+                    "recipe_version": "v1",
+                    "measurements": {"quality": {"value": quality, "uncertainty": 2.0}, "samples": 30},
+                    "coverage": {"evaluated": 30, "required": 30},
+                    "provenance": {"source_revision": "r1", "artifact_ref": "art-1", "raw_results": []},
+                    "observed_at_unix": 95, "confidence": "high"
+                },
+                "usage": {"profile_version": "w1", "uncached_input_tokens": 1000,
+                    "cached_input_tokens": 0, "output_tokens": 1000, "other_units": []}
+            }]
+        })
+    };
+    let coding = dir.join("coding.json");
+    let reasoning = dir.join("reasoning.json");
+    std::fs::write(
+        &coding,
+        serde_json::to_vec(&bundle("coding", 90.0)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &reasoning,
+        serde_json::to_vec(&bundle("reasoning", 80.0)).unwrap(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_arouter"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+    };
+    let cfg = cfg_path.to_str().unwrap();
+
+    // publish both routes, then find the coding snapshot id in history
+    let apply = run(&[
+        "rank",
+        "apply",
+        "--config",
+        cfg,
+        coding.to_str().unwrap(),
+        reasoning.to_str().unwrap(),
+    ]);
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let history = state.join("ranking-history");
+    let coding_id = history
+        .read_dir()
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            v["rules"]["use_case"] == "coding"
+        })
+        .expect("coding history entry")
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // republish with a WORSE coding snapshot, then roll back
+    std::fs::write(
+        &coding,
+        serde_json::to_vec(&bundle("coding", 70.0)).unwrap(),
+    )
+    .unwrap();
+    let apply = run(&["rank", "apply", "--config", cfg, coding.to_str().unwrap()]);
+    assert!(apply.status.success());
+    let current: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("rankings.auto.json")).unwrap())
+            .unwrap();
+    let quality_of =
+        |v: &serde_json::Value| serde_json::to_string(&v["routes"][0]["selection"]).unwrap();
+    let history_entry: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(history.join(format!("{coding_id}.json"))).unwrap(),
+    )
+    .unwrap();
+    // degraded snapshot differs from the recorded history entry
+    assert_ne!(
+        quality_of(&current),
+        serde_json::to_string(&history_entry["selection"]).unwrap(),
+        "degraded snapshot active"
+    );
+
+    let rollback = run(&["rank", "rollback", "--config", cfg, &coding_id]);
+    assert!(
+        rollback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    let out: serde_json::Value = serde_json::from_slice(&rollback.stdout).unwrap();
+    assert_eq!(out["rolled_back"], json!(["arouter-coding-best"]));
+    let restored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("rankings.auto.json")).unwrap())
+            .unwrap();
+    // only the rolled-back route is active, byte-identical to history
+    assert_eq!(restored["routes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        restored["routes"][0], history_entry,
+        "history snapshot restored"
+    );
+
+    // unknown id → hard failure, state untouched
+    let missing = run(&["rank", "rollback", "--config", cfg, "deadbeef"]);
+    assert!(!missing.status.success());
+    assert_eq!(
+        std::fs::read_to_string(state.join("rankings.auto.json")).unwrap(),
+        serde_json::to_string(&restored).unwrap()
+    );
+
+    // tampered history file (content id ≠ file name) → rejected
+    std::fs::write(
+        history.join(format!("{coding_id}.json")),
+        serde_json::to_vec(&bundle("coding", 99.0)).unwrap(),
+    )
+    .unwrap();
+    let tampered = run(&["rank", "rollback", "--config", cfg, &coding_id]);
+    assert!(!tampered.status.success());
+
+    // config no longer knows the offering → rollback rejected before any
+    // write (access/pricing checks still apply on rollback)
+    let broken_cfg = dir.join("broken.toml");
+    std::fs::write(
+        &broken_cfg,
+        format!(
+            "[server]\nstate_dir = {:?}\n\n[[models]]\nid = \"p/m\"\ngrade = \"A\"\n\
+             pool = [\"ondemand\"]\nbase_url = \"http://127.0.0.1:1/v1\"\n\
+             context = 128000\n",
+            state
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        history.join(format!("{coding_id}.json")),
+        serde_json::to_vec(&bundle("coding", 90.0)).unwrap(),
+    )
+    .unwrap();
+    let rejected = run(&[
+        "rank",
+        "rollback",
+        "--config",
+        broken_cfg.to_str().unwrap(),
+        &coding_id,
+    ]);
+    assert!(!rejected.status.success());
+    let still: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("rankings.auto.json")).unwrap())
+            .unwrap();
+    assert_eq!(still["routes"].as_array().unwrap().len(), 1);
+
+    // path traversal ids never reach the filesystem
+    let traversal = run(&["rank", "rollback", "--config", cfg, "../../etc/passwd"]);
+    assert!(!traversal.status.success());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -137,6 +137,16 @@ enum RankCommand {
         /// One validated ranking input bundle per route
         inputs: Vec<PathBuf>,
     },
+    /// Restore one or more routes from history snapshots, revalidated
+    /// against the CURRENT config (rollback must still pass access and
+    /// pricing checks), then published atomically as the activated state
+    Rollback {
+        /// Config path (for `server.state_dir`)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// History snapshot ids (`{state_dir}/ranking-history/<id>.json`)
+        snapshot_ids: Vec<String>,
+    },
 }
 
 /// host[:port] → http://host:port/status.json (http scheme optional)
@@ -193,6 +203,12 @@ async fn main() -> anyhow::Result<()> {
                         .iter()
                         .map(|p| build(p))
                         .collect::<anyhow::Result<Vec<_>>>()?;
+                    // single-run lock: a weekly timer and a manual apply
+                    // must never interleave their add-then-swap sequences
+                    let _lock = arouter::ranking::lock::RankingLock::acquire(
+                        &arouter::ranking::lock::lock_path(&state_dir),
+                    )
+                    .map_err(anyhow::Error::msg)?;
                     let published = arouter::ranking::publish::publish(&state_dir, snapshots)
                         .map_err(anyhow::Error::msg)?;
                     serde_json::json!({
@@ -201,6 +217,66 @@ async fn main() -> anyhow::Result<()> {
                         "history_dir": published.history_dir.display().to_string(),
                         "note": "reload the daemon (SIGHUP or config change) to activate; \
                                   serving only uses these when ranking.task_routes = true",
+                    })
+                }
+                RankCommand::Rollback {
+                    config,
+                    snapshot_ids,
+                } => {
+                    if snapshot_ids.is_empty() {
+                        anyhow::bail!("rank rollback needs at least one snapshot id");
+                    }
+                    let cfg = arouter::config::Config::load(config.as_deref())?;
+                    let state_dir = std::path::PathBuf::from(arouter::config::expand_tilde(
+                        &cfg.server.state_dir,
+                    ));
+                    let _lock = arouter::ranking::lock::RankingLock::acquire(
+                        &arouter::ranking::lock::lock_path(&state_dir),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    let history_dir = state_dir.join("ranking-history");
+                    let mut snapshots = Vec::new();
+                    for id in &snapshot_ids {
+                        // ids are hex digests produced by `snapshot.id()`;
+                        // reject anything that could traverse paths
+                        if id.is_empty()
+                            || id.len() > 128
+                            || id.contains('/')
+                            || id.contains('\\')
+                            || id.contains("..")
+                            || id.starts_with('.')
+                        {
+                            anyhow::bail!("invalid snapshot id {id:?}");
+                        }
+                        let path = history_dir.join(format!("{id}.json"));
+                        let bytes = std::fs::read(&path)
+                            .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+                        let snapshot: arouter::ranking::snapshot::Snapshot =
+                            serde_json::from_slice(&bytes)
+                                .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
+                        // rollback must land on the exact recorded snapshot
+                        let actual = snapshot.id().map_err(anyhow::Error::msg)?;
+                        if actual != *id {
+                            anyhow::bail!(
+                                "snapshot id mismatch: {id} contains {actual} \
+                                 (history file was modified?)"
+                            );
+                        }
+                        snapshots.push(snapshot);
+                    }
+                    // strict validation against the CURRENT config — rollback
+                    // restores ranking data but still passes current access
+                    // and pricing checks; a rejected route aborts before any
+                    // write instead of silently degrading the active state
+                    arouter::ranking::activation::RouteTable::build(&cfg, &snapshots)
+                        .map_err(|e| anyhow::anyhow!("rollback rejected: {e}"))?;
+                    let published = arouter::ranking::publish::publish(&state_dir, snapshots)
+                        .map_err(anyhow::Error::msg)?;
+                    serde_json::json!({
+                        "rolled_back": published.routes,
+                        "rankings_path": published.rankings_path.display().to_string(),
+                        "note": "rollback replaces the activated routes; reload the \
+                                  daemon (SIGHUP or config change) to activate",
                     })
                 }
             };
