@@ -35,10 +35,13 @@ pub mod routing {
 /// Offline ranking contracts; not used by the serving selection path yet.
 pub mod ranking {
     pub mod catalog;
+    pub mod compute;
     pub mod evidence;
     pub mod openai;
     pub mod provider;
     pub mod schema;
+    pub mod select;
+    pub mod snapshot;
 }
 
 /// Dynamic routing state: quota windows, quota engine, health breaker,

@@ -370,6 +370,38 @@ Absolute balance amounts are not converted into quota percentages or model price
 Step 1 still excludes tiered pricing and additional catalog adapters. These remain
 explicitly unsupported; manual/header quota snapshot bridges are not implemented.
 The initial contracts can support step 2 offline ranking with this limited scope.
+
+Step 2 has started in `src/ranking/compute.rs`: pure weighted scoring requires
+exact recipe task coverage, finite results in [0, 1], and positive weights.
+Task-cost estimation uses explicit versioned workloads, disjoint cached/uncached
+input and output usage, and named non-token billables. Missing required prices,
+missing billable usage, duplicate charges, and overflow fail rather than producing
+favorable estimates. Unit and config/JSON integration tests cover these functions.
+`src/ranking/select.rs` now provides limited offline cheap/balanced/best selection
+for an already access/capability-filtered on-demand candidate set. It requires
+matching evidence identity, common source/recipe/workload versions, full metadata,
+freshness, minimum samples, and explicit controlled-evaluation uncertainty. It
+uses the supplied score minus uncertainty (clamped at zero), enforces quality
+floors and estimated task budgets, and returns deterministic ID ties and exclusion
+reasons. Missing uncertainty is not invented from confidence labels. Empty results
+remain exhausted; no floor relaxation or pool crossing occurs.
+
+Quota/local selection, security thresholds, imported-score selection, and fast
+policy are explicitly rejected until their respective methodology and tie-break
+integrations exist. Unit and integration tests cover freshness, invalid rules,
+policy choices, permutation determinism, incompatible identities, and exhaustion.
+`src/ranking/snapshot.rs` builds single-route offline snapshots with schema/scoring
+versions, creation time, rules, sorted evidence references/digests, candidates,
+and exclusions. Content-derived IDs are deterministic for identical inputs and
+timestamps. Dry-run diffs report position/score/cost changes, additions/removals,
+exclusion reasons, and rule/evidence changes; incompatible routes or versions
+cannot be compared. JSON integration tests cover round-trips, permutation-stable
+IDs, budget removals, and evidence-driven exhaustion.
+
+These snapshots are offline diagnostic records, not validated activation inputs:
+there is no publication, CLI, import trust validation, or runtime swap. Hashes are
+not signatures. Uncertainty methodology and richer explanations remain
+unimplemented; serving is still unchanged.
 The legacy discovery bridge still consumes existing normalized prices; the new
 catalog intake independently validates raw provider rates. Unit fixtures cover
 units, unknown and zero prices, malformed rates, unsupported tiers, malformed

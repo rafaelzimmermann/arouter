@@ -376,6 +376,33 @@ fn imported_evidence_requires_traceable_complete_coverage_after_roundtrip() {
 }
 
 #[test]
+fn offline_scoring_and_cost_use_versioned_inputs() {
+    use arouter::ranking::compute::{task_cost_usd, QualityRecipe, TaskUsage};
+    use std::collections::BTreeMap;
+    let recipe: QualityRecipe = serde_json::from_str(
+        r#"{"version":"coding-v1","task_weights":{"debug":2.0,"generate":1.0}}"#,
+    )
+    .unwrap();
+    let results = BTreeMap::from([("debug".into(), 0.5), ("generate".into(), 1.0)]);
+    assert_eq!(recipe.score(&results).unwrap(), 100.0 * (2.0 / 3.0));
+    let cfg: Config = toml::from_str(&format!(
+        "{BASE}{MAPPING}\ninput_per_mtok = 2.0\noutput_per_mtok = 8.0"
+    ))
+    .unwrap();
+    let offering = provider::from_config(&cfg).unwrap().remove(0);
+    let usage = TaskUsage {
+        profile_version: "coding-workload-v1".into(),
+        uncached_input_tokens: 1000,
+        cached_input_tokens: 0,
+        output_tokens: 500,
+        other_units: BTreeMap::new(),
+    };
+    assert_eq!(task_cost_usd(&offering.pricing, &usage).unwrap(), 0.006);
+    let cfg: Config = toml::from_str(&format!("{BASE}{MAPPING}")).unwrap();
+    assert!(task_cost_usd(&provider::from_config(&cfg).unwrap()[0].pricing, &usage).is_err());
+}
+
+#[test]
 fn explicit_prices_and_setup_survive_serialization() {
     let cfg: Config = toml::from_str(&format!(
         "{BASE}{MAPPING}\ninput_per_mtok = 0.0\noutput_per_mtok = 2.0"
