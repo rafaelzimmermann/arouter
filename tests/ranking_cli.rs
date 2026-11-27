@@ -308,6 +308,23 @@ fn rank_apply_publishes_atomically_and_keeps_bounded_history() {
     let coding_path = coding.to_str().unwrap();
     let reasoning_path = reasoning.to_str().unwrap();
 
+    // A concurrent CLI publisher must fail before writing active state.
+    #[cfg(unix)]
+    {
+        let lock = arouter::ranking::lock::RankingLock::acquire(
+            &arouter::ranking::lock::lock_path(&state),
+        )
+        .unwrap();
+        let blocked = run(&["rank", "apply", "--config", cfg, coding_path]);
+        assert!(!blocked.status.success());
+        assert!(
+            String::from_utf8_lossy(&blocked.stderr).contains("another ranking operation holds")
+        );
+        assert!(!state.join("rankings.auto.json").exists());
+        assert!(!state.join("ranking-history").exists());
+        drop(lock);
+    }
+
     // publish two routes
     let apply = run(&[
         "rank",

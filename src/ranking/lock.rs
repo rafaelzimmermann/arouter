@@ -9,7 +9,7 @@
 #[cfg(unix)]
 mod imp {
     use std::fs::{File, OpenOptions};
-    use std::io::{Seek, Write};
+    use std::io::{Read, Seek, Write};
     use std::os::unix::io::AsRawFd;
     use std::path::Path;
 
@@ -46,9 +46,13 @@ mod imp {
                 .open(path)
                 .map_err(|e| format!("open lock {}: {e}", path.display()))?;
             // SAFETY: flock(2) on a raw fd we own; the fd stays open for
-            // the guard's lifetime and the lock is advisory, process-scoped.
+            // the guard's lifetime and the lock is advisory.
             let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX_NB) };
             if rc != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    return Err(format!("acquire lock {}: {error}", path.display()));
+                }
                 let holder = read_holder(path);
                 return Err(format!(
                     "another ranking operation holds {}{}",
@@ -68,8 +72,11 @@ mod imp {
     }
 
     fn read_holder(path: &Path) -> String {
-        std::fs::read_to_string(path)
+        let mut holder = String::new();
+        File::open(path)
+            .and_then(|file| file.take(32).read_to_string(&mut holder))
             .ok()
+            .map(|_| holder)
             .filter(|s| !s.trim().is_empty())
             .and_then(|s| s.trim().parse::<u32>().ok())
             .map(|pid| format!(" (pid {pid})"))
@@ -85,10 +92,7 @@ mod imp {
 
     impl RankingLock {
         pub fn acquire(_path: &Path) -> Result<Self, String> {
-            // no portable advisory lock on this platform; publication is
-            // still atomic, only mutual exclusion of concurrent runs is
-            // unavailable
-            Ok(Self)
+            Err("ranking publication requires advisory locking; unsupported platform".into())
         }
     }
 }
@@ -104,6 +108,13 @@ pub fn lock_path(state_dir: &std::path::Path) -> std::path::PathBuf {
 mod tests {
     use super::*;
 
+    #[cfg(not(unix))]
+    #[test]
+    fn unsupported_platform_rejects_publication_lock() {
+        assert!(RankingLock::acquire(std::path::Path::new("ranking.lock")).is_err());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn second_acquire_fails_and_reports_holder() {
         let dir = std::env::temp_dir().join(format!("arouter-lock-{}", std::process::id()));
@@ -113,7 +124,6 @@ mod tests {
         let first = RankingLock::acquire(&path).expect("first acquire");
         let second = RankingLock::acquire(&path);
         let err = second.err().expect("concurrent acquire must fail fast");
-        #[cfg(unix)]
         assert!(
             err.contains(&std::process::id().to_string()),
             "holder pid in {err}"
