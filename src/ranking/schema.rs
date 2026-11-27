@@ -196,7 +196,7 @@ impl std::fmt::Display for TaskRoute {
 /// variants; revisions are pinned where possible and mutable aliases
 /// require periodic revalidation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ModelVariant {
     /// Canonical, provider-agnostic model spelling (e.g. `zai/glm-5.3`).
     pub canonical_id: String,
@@ -248,6 +248,7 @@ impl ModelVariant {
 /// tool call, …). Folded into task-cost estimation by the ranking engine
 /// without double-counting tokens already included in provider totals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BillableItem {
     /// What is billed (e.g. `per-image-input`, `per-tool-call`).
     pub label: String,
@@ -263,7 +264,7 @@ pub struct BillableItem {
 /// invented as favorable (free) values, and paid-pool decisions treat
 /// incomplete pricing as ineligible.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Pricing {
     /// ISO currency code; adapters normalize to a single currency per
     /// record (default `USD`).
@@ -415,6 +416,7 @@ impl OfferingCapabilities {
 /// upstream id. Offering-specific refusals, latency, reliability, and
 /// feature support attach here, not to the variant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderOffering {
     /// The canonical variant being offered.
     pub variant: ModelVariant,
@@ -527,6 +529,7 @@ impl std::fmt::Display for Confidence {
 
 /// A normalized 0–100 quality score with its uncertainty.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Score {
     /// Point estimate in 0–100 (100 × weighted mean task result for
     /// controlled evaluations).
@@ -541,7 +544,7 @@ pub struct Score {
 /// and operational failures are separate measures — refusals are never
 /// double-penalized inside an opaque composite score.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Measurements {
     /// Normalized 0–100 task quality for the use case, when the recipe
     /// produced one. Missing evidence is unknown, not zero.
@@ -597,6 +600,7 @@ pub struct RawMeasurement {
 /// §Provider and evidence abstraction). Evidence is immutable once
 /// recorded; re-measuring writes a new record with a new timestamp.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvaluationEvidence {
     /// What was measured — variant or offering.
     pub subject: EvidenceSubject,
