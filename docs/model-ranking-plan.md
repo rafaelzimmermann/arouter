@@ -509,8 +509,18 @@ dispatch. Step 4's runtime scope is complete; shadow operation (step 5) and
 automatic weekly activation (step 6) remain.
 
 Open step-4 follow-ups: task-route entries in `/status.json` and metrics
-counters; `arouter rank apply`-style publication tooling (currently the
-rankings file is operator-assembled from `rank build` output).
+counters.
+
+Publication tooling now exists: `arouter rank apply --config <cfg> input.json…`
+validates each input bundle, then publishes additively-then-swap — history
+entries first (`{state_dir}/ranking-history/<snapshot-id>.json`, bounded to
+the 50 newest), then the rankings file atomically (tmp + fsync + rename,
+0600). Duplicate routes or invalid bundles abort before any write, leaving
+the previous rankings file untouched. The daemon activates the file on its
+next reload and only serves routes when `ranking.task_routes = true`.
+Unit and CLI integration tests cover atomic publication, duplicate/invalid
+aborts, no temp-file residue, and history bounding. Automatic weekly
+scheduling (timer, lock, catch-up) remains step-6 work.
 
 ## Validation and acceptance
 

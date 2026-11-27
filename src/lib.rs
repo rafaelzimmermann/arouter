@@ -40,6 +40,7 @@ pub mod ranking {
     pub mod evidence;
     pub mod openai;
     pub mod provider;
+    pub mod publish;
     pub mod schema;
     pub mod security;
     pub mod select;

@@ -127,6 +127,16 @@ enum RankCommand {
         old_input: PathBuf,
         new_input: PathBuf,
     },
+    /// Validate input bundles and atomically publish them as the
+    /// activated rankings (`{state_dir}/rankings.auto.json`); the daemon
+    /// picks them up on its next reload (SIGHUP / config change)
+    Apply {
+        /// Config path (for `server.state_dir`)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// One validated ranking input bundle per route
+        inputs: Vec<PathBuf>,
+    },
 }
 
 /// host[:port] → http://host:port/status.json (http scheme optional)
@@ -171,6 +181,28 @@ async fn main() -> anyhow::Result<()> {
                     arouter::ranking::snapshot::diff(&build(&old_input)?, &build(&new_input)?)
                         .map_err(anyhow::Error::msg)?,
                 )?,
+                RankCommand::Apply { config, inputs } => {
+                    if inputs.is_empty() {
+                        anyhow::bail!("rank apply needs at least one input bundle");
+                    }
+                    let cfg = arouter::config::Config::load(config.as_deref())?;
+                    let state_dir = std::path::PathBuf::from(arouter::config::expand_tilde(
+                        &cfg.server.state_dir,
+                    ));
+                    let snapshots = inputs
+                        .iter()
+                        .map(|p| build(p))
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    let published = arouter::ranking::publish::publish(&state_dir, snapshots)
+                        .map_err(anyhow::Error::msg)?;
+                    serde_json::json!({
+                        "published": published.routes,
+                        "rankings_path": published.rankings_path.display().to_string(),
+                        "history_dir": published.history_dir.display().to_string(),
+                        "note": "reload the daemon (SIGHUP or config change) to activate; \
+                                  serving only uses these when ranking.task_routes = true",
+                    })
+                }
             };
             println!("{}", serde_json::to_string_pretty(&output)?);
             Ok(())

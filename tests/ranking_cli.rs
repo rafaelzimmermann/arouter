@@ -226,3 +226,163 @@ fn offline_commands_validate_recompute_and_never_activate() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn rank_apply_publishes_atomically_and_keeps_bounded_history() {
+    let dir = std::env::temp_dir().join(format!("arouter-rank-apply-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // config supplying state_dir for `rank apply`
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!("[server]\nstate_dir = {:?}\n", dir.join("state")),
+    )
+    .unwrap();
+    let state = dir.join("state");
+
+    let bundle = |use_case: &str, quality: f64| {
+        let offering = json!({
+            "variant": {"canonical_id": "canon/m", "revision": null, "reasoning_effort": null,
+                "quantization": null, "context_tokens": 128000, "evaluation_setup": "setup-v1"},
+            "provider": "p", "account": "acct-1", "upstream_id": "m", "wire": "openai",
+            "pricing": {"currency": "USD", "uncached_input_per_mtok": 2.0,
+                "cached_input_per_mtok": null, "output_per_mtok": 4.0,
+                "other_billable": [], "observed_at_unix": null},
+            "capabilities": {"vision": "unknown", "reasoning": "unknown",
+                "tools": "unknown", "structured_output": "unknown"},
+            "pools": ["ondemand"], "profiles": []
+        });
+        let variant_key = arouter::ranking::schema::ModelVariant {
+            canonical_id: "canon/m".into(),
+            context_tokens: Some(128000),
+            evaluation_setup: Some("setup-v1".into()),
+            ..Default::default()
+        }
+        .key();
+        json!({
+            "schema_version": 1,
+            "rules": {
+                "use_case": use_case, "policy": "best", "pool": "ondemand", "source": "suite",
+                "recipe_version": "v1", "workload_version": "w1", "now": 100,
+                "max_evidence_age_secs": 60, "max_price_age_secs": 60, "min_samples": 10,
+                "quality_floor": 50.0, "quality_gap": 5.0, "max_task_usd": 1.0
+            },
+            "candidates": [{
+                "offering": offering,
+                "evidence": {
+                    "subject": {"Offering": {"offering_id": serde_json::to_string(&("p", "acct-1", "m")).unwrap(), "variant_key": variant_key}},
+                    "use_case": use_case, "source": "suite", "source_kind": "local-evaluation",
+                    "recipe_version": "v1",
+                    "measurements": {"quality": {"value": quality, "uncertainty": 2.0}, "samples": 30},
+                    "coverage": {"evaluated": 30, "required": 30},
+                    "provenance": {"source_revision": "r1", "artifact_ref": "art-1", "raw_results": []},
+                    "observed_at_unix": 95, "confidence": "high"
+                },
+                "usage": {"profile_version": "w1", "uncached_input_tokens": 1000,
+                    "cached_input_tokens": 0, "output_tokens": 1000, "other_units": []}
+            }]
+        })
+    };
+    let coding = dir.join("coding.json");
+    let reasoning = dir.join("reasoning.json");
+    std::fs::write(
+        &coding,
+        serde_json::to_vec(&bundle("coding", 90.0)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &reasoning,
+        serde_json::to_vec(&bundle("reasoning", 80.0)).unwrap(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_arouter"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+    };
+    let cfg = cfg_path.to_str().unwrap();
+    let coding_path = coding.to_str().unwrap();
+    let reasoning_path = reasoning.to_str().unwrap();
+
+    // publish two routes
+    let apply = run(&[
+        "rank",
+        "apply",
+        "--config",
+        cfg,
+        coding_path,
+        reasoning_path,
+    ]);
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let out: serde_json::Value = serde_json::from_slice(&apply.stdout).unwrap();
+    assert_eq!(
+        out["published"],
+        json!(["arouter-coding-best", "arouter-reasoning-best"])
+    );
+    let rankings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("rankings.auto.json")).unwrap())
+            .unwrap();
+    assert_eq!(rankings["routes"].as_array().unwrap().len(), 2);
+    // one history entry per route
+    let history = state.join("ranking-history");
+    assert_eq!(history.read_dir().unwrap().count(), 2);
+    // no temp files left behind
+    assert!(!state.join("rankings.auto.json.tmp").exists());
+
+    // republishing the same routes is a duplicate → nonzero, previous
+    // rankings file untouched
+    let before = std::fs::read_to_string(state.join("rankings.auto.json")).unwrap();
+    let dup = run(&["rank", "apply", "--config", cfg, coding_path, coding_path]);
+    assert!(!dup.status.success());
+    assert_eq!(
+        std::fs::read_to_string(state.join("rankings.auto.json")).unwrap(),
+        before
+    );
+
+    // invalid bundle → nothing published
+    std::fs::write(&coding, b"nonsense").unwrap();
+    let bad = run(&["rank", "apply", "--config", cfg, coding_path]);
+    assert!(!bad.status.success());
+    assert_eq!(
+        std::fs::read_to_string(state.join("rankings.auto.json")).unwrap(),
+        before
+    );
+
+    // history stays bounded: pre-seed old entries, publish again
+    std::fs::write(
+        &coding,
+        serde_json::to_vec(&bundle("coding", 91.0)).unwrap(),
+    )
+    .unwrap();
+    for i in 0..60 {
+        std::fs::write(history.join(format!("old-{i:03}.json")), "{}").unwrap();
+    }
+    let apply = run(&[
+        "rank",
+        "apply",
+        "--config",
+        cfg,
+        coding_path,
+        reasoning_path,
+    ]);
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let kept = history.read_dir().unwrap().count();
+    assert!(kept <= 50, "history must stay bounded, got {kept}");
+    let fresh = std::fs::read_to_string(state.join("rankings.auto.json")).unwrap();
+    let fresh: serde_json::Value = serde_json::from_str(&fresh).unwrap();
+    assert_eq!(fresh["routes"].as_array().unwrap().len(), 2);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
