@@ -46,9 +46,10 @@ pub struct Scopes {
     /// use-case tokens (canonical names plus the `hard-tasks` alias).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_cases: Option<Vec<String>>,
-    /// Allowed selection-policy tokens. `fast` is rejected: it is not
-    /// selectable until latency telemetry exists, so a scope allowing it
-    /// would promise routing that cannot happen.
+    /// Allowed selection-policy tokens (cheap | balanced | best | fast).
+    /// `fast` is selectable: its candidates require measured latency
+    /// evidence, so a `fast` route without telemetry stays exhausted
+    /// rather than promising routing that cannot happen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policies: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,19 +83,10 @@ impl Scopes {
         }
         if let Some(policies) = &self.policies {
             for p in policies {
-                match SelectionPolicy::parse(p) {
-                    Some(SelectionPolicy::Fast) => {
-                        return Err(
-                            "policy \"fast\" is not selectable until latency telemetry exists"
-                                .into(),
-                        )
-                    }
-                    Some(_) => {}
-                    None => {
-                        return Err(format!(
-                            "unknown policy {p:?} (valid: cheap | balanced | best)"
-                        ))
-                    }
+                if SelectionPolicy::parse(p).is_none() {
+                    return Err(format!(
+                        "unknown policy {p:?} (valid: cheap | balanced | best | fast)"
+                    ));
                 }
             }
         }
@@ -720,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn scope_validation_rejects_unknown_unselectable_and_blank_tokens() {
+    fn scope_validation_rejects_unknown_and_blank_tokens() {
         for bad in [
             Scopes {
                 use_cases: Some(vec!["telepathy".into()]),
@@ -728,10 +720,6 @@ mod tests {
             },
             Scopes {
                 use_cases: Some(vec!["".into()]),
-                ..Scopes::default()
-            },
-            Scopes {
-                policies: Some(vec!["fast".into()]),
                 ..Scopes::default()
             },
             Scopes {
@@ -743,6 +731,16 @@ mod tests {
             let store = TokenStore::open(tmpdir().to_str().unwrap()).unwrap();
             assert!(store.create("nope", bad, "test").is_err());
         }
+        // `fast` is a valid scope now that selection exists: the route
+        // itself stays exhausted until latency evidence is published
+        let fast = Scopes {
+            policies: Some(vec!["fast".into()]),
+            ..Scopes::default()
+        };
+        assert!(fast.validate().is_ok());
+        assert!(fast
+            .task_route_permitted(&TaskRoute::parse("arouter-coding-fast").unwrap())
+            .is_ok());
         // legacy scopes (no new fields) stay valid and deserialize from
         // the pre-task-route tokens.toml shape
         let legacy: Scopes = serde_json::from_str(r#"{"pools":["quota"],"grades":["A"]}"#).unwrap();

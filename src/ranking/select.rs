@@ -40,6 +40,10 @@ pub struct RankedCandidate {
     pub offering_id: String,
     pub conservative_quality: f64,
     pub task_usd: f64,
+    /// Representative observed task latency (ms) — present exactly when
+    /// the `fast` policy selected on it. Other policies leave it `None`
+    /// rather than inventing a latency for the record.
+    pub latency_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -91,6 +95,16 @@ fn eligible(
     if quality < rules.quality_floor {
         return Err("below quality floor");
     }
+    // fast orders on measured latency: unmeasured candidates are
+    // excluded, never treated as zero-latency
+    let latency_ms = if rules.policy == SelectionPolicy::Fast {
+        match e.measurements.latency_ms {
+            Some(ms) if ms.is_finite() && ms >= 0.0 => Some(ms),
+            _ => return Err("latency not measured"),
+        }
+    } else {
+        None
+    };
     if candidate.usage.profile_version != rules.workload_version {
         return Err("incompatible workload profile");
     }
@@ -112,6 +126,7 @@ fn eligible(
         offering_id: o.id(),
         conservative_quality: quality,
         task_usd: cost,
+        latency_ms,
     })
 }
 
@@ -123,9 +138,6 @@ pub fn validate_rules(rules: &SelectionRules) -> Result<(), String> {
         return Err(
             "quota/local policy selection requires quota/residency tie-break integration".into(),
         );
-    }
-    if rules.policy == SelectionPolicy::Fast {
-        return Err("fast policy requires latency telemetry".into());
     }
     if rules.use_case == UseCase::SecurityInvestigation {
         return Err("security selection requires reviewed refusal/completion thresholds".into());
@@ -187,12 +199,20 @@ pub fn select(candidates: &[Candidate<'_>], rules: &SelectionRules) -> Result<Se
         }
     }
     result.candidates.sort_by(|a, b| {
-        let order = if rules.policy == SelectionPolicy::Best {
-            b.conservative_quality
+        let order = match rules.policy {
+            SelectionPolicy::Best => b
+                .conservative_quality
                 .total_cmp(&a.conservative_quality)
-                .then_with(|| a.task_usd.total_cmp(&b.task_usd))
-        } else {
-            a.task_usd.total_cmp(&b.task_usd)
+                .then_with(|| a.task_usd.total_cmp(&b.task_usd)),
+            // fast: minimize observed latency above the quality floor;
+            // the floor already gated eligibility, so it is not rescored
+            SelectionPolicy::Fast => a
+                .latency_ms
+                .unwrap_or(f64::INFINITY)
+                .total_cmp(&b.latency_ms.unwrap_or(f64::INFINITY))
+                .then_with(|| a.task_usd.total_cmp(&b.task_usd)),
+            // cheap/balanced: minimize estimated task cost
+            _ => a.task_usd.total_cmp(&b.task_usd),
         };
         order.then_with(|| a.offering_id.cmp(&b.offering_id))
     });

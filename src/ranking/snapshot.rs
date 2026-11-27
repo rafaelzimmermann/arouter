@@ -9,7 +9,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: u32 = 2;
-pub const SCORING_VERSION: &str = "controlled-lower-bound-v1";
+/// v2: the `fast` policy ranks on measured latency (`latency_ms` in the
+/// selection and evidence); cheap/balanced/best scoring is unchanged.
+/// Old v1 snapshots are rejected at activation — rebuild them.
+pub const SCORING_VERSION: &str = "controlled-lower-bound-v2";
 
 /// One evidence reference per input offering, including excluded candidates.
 /// Stores no prompts, endpoint URLs, credentials, or arbitrary raw artifacts.

@@ -402,9 +402,20 @@ floors and estimated task budgets, and returns deterministic ID ties and exclusi
 reasons. Missing uncertainty is not invented from confidence labels. Empty results
 remain exhausted; no floor relaxation or pool crossing occurs.
 
-Quota/local selection, security thresholds, imported-score selection, and fast
-policy are explicitly rejected until their respective methodology and tie-break
-integrations exist. Unit and integration tests cover freshness, invalid rules,
+Quota/local selection, security thresholds, and imported-score selection
+are explicitly rejected until their respective methodology and tie-break
+integrations exist. The `fast` policy (step 7) is implemented: it
+minimizes observed task latency above the quality floor, ranking on a
+new `Measurements::latency_ms` — a recorded representative statistic
+(e.g. p50) attached to the offering's evidence. Latency is never
+invented: candidates without a measurement are excluded (`latency not
+measured`), so a fast route activates only when latency telemetry
+actually exists and otherwise serves exhaustion. Non-fast selections
+leave `latency_ms` out of the ranked record; cost is still the
+deterministic tie-break, then offering id. `SCORING_VERSION` is bumped
+to `controlled-lower-bound-v2` (cheap/balanced/best scoring unchanged);
+v1 snapshots are rejected at activation and must be rebuilt.
+Unit and integration tests cover freshness, invalid rules,
 policy choices, permutation determinism, incompatible identities, and exhaustion.
 `src/ranking/snapshot.rs` builds single-route offline snapshots with schema/scoring
 versions, creation time, rules, sorted evidence references/digests, candidates,
@@ -475,8 +486,10 @@ threshold calibration and uncertainty methodology precede any enablement.
 
 Step 4 has started with task-route scope semantics: `tokens::Scopes` gained
 optional `use_cases` and `policies` allow-lists (backward-compatible with
-existing `tokens.toml`). `Scopes::validate` rejects unknown or blank tokens and
-the unselectable `fast` policy; `Scopes::task_route_permitted` narrows route
+existing `tokens.toml`). `Scopes::validate` rejects unknown or blank
+tokens (`fast` is an accepted policy scope now that selection computes
+it — the route itself stays exhausted without latency evidence);
+`Scopes::task_route_permitted` narrows route
 selection like every other scope field, while legacy `pools`/`grades` scopes
 keep intersecting the candidate set itself — a task alias can never broaden
 grade- or pool-restricted access. `TokenStore::create` re-validates behind the
@@ -559,6 +572,15 @@ and the systemd timer units (with persistent missed-run catch-up) close
 the remaining step-6 scheduling work; automating the evaluation pipeline
 itself (`rank refresh`, steps 1–5) remains open until evaluation
 execution exists outside the operator's manual flow.
+
+Step 7 (the `fast` latency policy) is implemented end-to-end: selection
+ranks by measured `latency_ms` above the quality floor, `TaskRoute`
+parses `arouter-<use-case>-fast`, token scopes accept a `fast` policy,
+and an e2e test proves the route serves the measured-quickest offering
+while unmeasured routes activate but stay exhausted (429, upstream
+untouched). The evidence gate is the telemetry requirement in the plan:
+nothing serves `fast` until latency measurements appear in published
+evidence bundles.
 
 ## Validation and acceptance
 

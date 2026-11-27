@@ -157,6 +157,9 @@ pub fn to_evidence(
             unnecessary_refusal_rate: summary.unnecessary_refusal_rate,
             useful_completion_rate: summary.useful_completion_rate,
             operational_failures: summary.operational_failures,
+            // latency is not part of the reviewed security rubric; the
+            // field stays explicitly unknown rather than defaulted
+            latency_ms: None,
         },
         coverage: Some(EvidenceCoverage {
             evaluated: summary.answered as u64,

@@ -92,12 +92,12 @@ impl std::fmt::Display for UseCase {
 /// Selection policy applied after eligibility filtering (plan
 /// §Classification): cheap minimizes estimated task cost above a quality
 /// floor, balanced minimizes cost within a quality gap of the best
-/// eligible candidate, best maximizes supported quality within budgets.
-///
-/// `Fast` exists in the schema so evidence and configuration can be
-/// written ahead of activation, but task routes do not expose it until
-/// representative task latency telemetry exists (implementation sequence
-/// step 7).
+/// eligible candidate, best maximizes supported quality within budgets,
+/// and fast minimizes observed task latency above a quality floor.
+/// `fast` candidates require an explicit `latency_ms` measurement in
+/// their evidence (implementation step 7): without one the candidate is
+/// excluded, so a fast route activates only when latency telemetry
+/// actually exists and stays exhausted otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SelectionPolicy {
@@ -154,10 +154,11 @@ impl TaskRoute {
     /// (plan: `top-model` maps to `general-best`; `best` is used instead
     /// of `expensive` because spending more is not itself an objective).
     ///
-    /// Returns `None` for non-task ids, unknown tokens, and `fast`
-    /// routes: `fast` is not selectable until latency telemetry exists,
-    /// so advertising it now would promise a policy arouter cannot
-    /// compute.
+    /// Returns `None` for non-task ids and unknown tokens. `fast` routes
+    /// parse like any other policy; whether one is SERVED still depends
+    /// on an activated snapshot whose candidates carried latency
+    /// evidence — otherwise the request fails closed like an unknown
+    /// route.
     pub fn parse(model_id: &str) -> Option<Self> {
         let id = model_id.trim();
         if id.eq_ignore_ascii_case("arouter-top-model") {
@@ -167,11 +168,7 @@ impl TaskRoute {
             });
         }
         let rest = id.strip_prefix("arouter-")?;
-        for policy in [
-            SelectionPolicy::Cheap,
-            SelectionPolicy::Balanced,
-            SelectionPolicy::Best,
-        ] {
+        for policy in SelectionPolicy::ALL {
             if let Some(use_case) = rest.strip_suffix(&format!("-{}", policy.as_str())) {
                 if let Some(use_case) = UseCase::parse(use_case) {
                     return Some(Self { use_case, policy });
@@ -561,6 +558,14 @@ pub struct Measurements {
     /// full, partial, refusal, and incorrect answers are distinguished in
     /// the fixture labels. `None` when unmeasured.
     pub useful_completion_rate: Option<f64>,
+    /// Representative observed task latency in milliseconds for the
+    /// `fast` policy (implementation step 7): a recorded statistic of the
+    /// measured tasks (e.g. p50), not a promise or a benchmark-invented
+    /// number. Carried per evidence record so it stays attached to the
+    /// offering and refreshes with the same cadence; `None` when the use
+    /// case does not measure latency — a `fast` selection treats such
+    /// candidates as unmeasured (excluded, never zero).
+    pub latency_ms: Option<f64>,
     /// Operational failures — transport errors, timeouts, rate limits,
     /// upstream content-filter responses — recorded separately from
     /// answer quality, never folded into it.
@@ -717,9 +722,11 @@ mod tests {
     }
 
     #[test]
-    fn task_route_rejects_fast_and_garbage() {
-        // fast exists in the schema but is not selectable yet
-        assert!(TaskRoute::parse("arouter-general-fast").is_none());
+    fn task_route_parses_all_policies_and_rejects_garbage() {
+        // fast parses now (step 7): serving still requires an activated
+        // snapshot with measured latency evidence
+        let fast = TaskRoute::parse("arouter-general-fast").unwrap();
+        assert_eq!(fast.policy, SelectionPolicy::Fast);
         // unknown tokens, missing prefix, bare use case
         assert!(TaskRoute::parse("arouter-telepathy-best").is_none());
         assert!(TaskRoute::parse("reasoning-balanced").is_none());
@@ -866,6 +873,7 @@ mod tests {
                 unnecessary_refusal_rate: Some(0.06),
                 useful_completion_rate: Some(0.9),
                 operational_failures: 1,
+                latency_ms: None,
             },
             coverage: None,
             provenance: None,

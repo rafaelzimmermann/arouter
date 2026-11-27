@@ -4362,7 +4362,6 @@ async fn token_use_case_and_policy_scopes() {
         serde_json::json!({"name": "x1", "use_cases": ["telepathy"]}),
         serde_json::json!({"name": "x2", "use_cases": [""]}),
         serde_json::json!({"name": "x3", "policies": ["expensive"]}),
-        serde_json::json!({"name": "x4", "policies": ["fast"]}),
     ] {
         let resp = post_json(&t.app, "/api/tokens", &h, bad).await;
         assert_eq!(
@@ -4427,6 +4426,23 @@ async fn token_use_case_and_policy_scopes() {
 /// (alpha quality 90, beta 80, both uncertainty 2, never stale) into
 /// `dir/rankings.auto.json`.
 fn write_coding_best_rankings(cfg: &Config, dir: &std::path::Path) {
+    write_rankings(
+        cfg,
+        dir,
+        arouter::ranking::schema::SelectionPolicy::Best,
+        &[None, None],
+    );
+}
+
+/// Publish a coding rankings file for `cfg`'s mapped models under the
+/// given policy, optionally attaching measured latency (ms) per model —
+/// alpha quality 90, beta 80, both uncertainty 2, never stale.
+fn write_rankings(
+    cfg: &Config,
+    dir: &std::path::Path,
+    policy: arouter::ranking::schema::SelectionPolicy,
+    latencies_ms: &[Option<f64>],
+) {
     use arouter::ranking::compute::TaskUsage;
     use arouter::ranking::schema::{
         Confidence, EvaluationEvidence, EvidenceCoverage, EvidenceProvenance, EvidenceSourceKind,
@@ -4447,7 +4463,8 @@ fn write_coding_best_rankings(cfg: &Config, dir: &std::path::Path) {
     let evidence: Vec<_> = offerings
         .iter()
         .zip([90.0, 80.0])
-        .map(|(offering, value)| EvaluationEvidence {
+        .zip(latencies_ms.iter().copied().chain(std::iter::repeat(None)))
+        .map(|((offering, value), latency_ms)| EvaluationEvidence {
             subject: EvidenceSubject::for_offering(offering),
             use_case: UseCase::Coding,
             source: "suite".into(),
@@ -4459,6 +4476,7 @@ fn write_coding_best_rankings(cfg: &Config, dir: &std::path::Path) {
                     uncertainty: Some(2.0),
                 }),
                 samples: 30,
+                latency_ms,
                 ..Default::default()
             },
             coverage: Some(EvidenceCoverage {
@@ -4476,7 +4494,7 @@ fn write_coding_best_rankings(cfg: &Config, dir: &std::path::Path) {
         .collect();
     let rules = SelectionRules {
         use_case: UseCase::Coding,
-        policy: arouter::ranking::schema::SelectionPolicy::Best,
+        policy,
         pool: arouter::config::Pool::Ondemand,
         source: "suite".into(),
         recipe_version: "v1".into(),
@@ -4842,6 +4860,139 @@ async fn task_route_migration_safety() {
     assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
     let body = body_string(resp).await;
     assert!(body.contains("\"layer\":\"caller\""), "{body}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Step 7 (plan §Implementation sequence): the `fast` policy serves only
+/// when candidates carry measured latency evidence — unmeasured routes
+/// activate but stay exhausted (fail closed, never zero-latency), and a
+/// `fast` policy scope is a valid token narrowing.
+#[tokio::test]
+async fn task_route_fast_serves_only_with_latency_evidence() {
+    let dir = std::env::temp_dir().join(format!("arouter-rank-fast-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (up_alpha, hits_alpha) = counting_good().await;
+    let (up_beta, hits_beta) = counting_good().await;
+    let mut cfg = Config::default();
+    cfg.server.state_dir = dir.to_str().unwrap().into();
+    cfg.ranking.task_routes = true;
+    cfg.models = vec![
+        model("p/alpha", "A", &["ondemand"], &up_alpha, 1.0, (2.0, 4.0)),
+        model("p/beta", "A", &["ondemand"], &up_beta, 1.0, (1.0, 2.0)),
+    ];
+    for (model_id, canonical, price) in [
+        ("p/alpha", "canon/alpha", 2.0),
+        ("p/beta", "canon/beta", 1.0),
+    ] {
+        cfg.ranking
+            .models
+            .push(arouter::config::RankingModelConfig {
+                model_id: model_id.into(),
+                canonical_id: canonical.into(),
+                account_ref: "acct-1".into(),
+                revision: None,
+                reasoning_effort: None,
+                quantization: None,
+                evaluation_setup: "setup-v1".into(),
+                input_per_mtok: Some(price),
+                output_per_mtok: Some(price),
+            });
+    }
+
+    // no latency evidence: the fast route activates but is exhausted —
+    // requests fail closed, never treat unmeasured as zero-latency
+    write_rankings(
+        &cfg,
+        &dir,
+        arouter::ranking::schema::SelectionPolicy::Fast,
+        &[None, None],
+    );
+    let t = test_app(cfg.clone());
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-fast",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = body_string(resp).await;
+    assert!(body.contains("arouter_exhausted"), "{body}");
+    assert_eq!(hits_alpha.load(Ordering::SeqCst), 0);
+    assert_eq!(hits_beta.load(Ordering::SeqCst), 0);
+
+    // measured latency: beta is quicker, so the fast route serves beta —
+    // even though alpha has the higher quality score
+    write_rankings(
+        &cfg,
+        &dir,
+        arouter::ranking::schema::SelectionPolicy::Fast,
+        &[Some(900.0), Some(100.0)],
+    );
+    let t = test_app(cfg.clone());
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-fast",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+    assert_eq!(hstr(&resp, "x-arouter-upstream"), "p/beta");
+    drop(resp.into_body().collect().await.unwrap());
+    assert_eq!(hits_alpha.load(Ordering::SeqCst), 0);
+    assert_eq!(hits_beta.load(Ordering::SeqCst), 1);
+
+    // a fast policy scope mints and permits the route
+    let (_, tok) = t
+        .tokens
+        .create(
+            "speedy",
+            arouter::tokens::Scopes {
+                policies: Some(vec!["fast".into()]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .unwrap();
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-fast",
+        false,
+        bearer(&tok),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(hits_beta.load(Ordering::SeqCst), 2);
+
+    // a non-fast policy scope still narrows it away (403)
+    let (_, slow_only) = t
+        .tokens
+        .create(
+            "cheap-only",
+            arouter::tokens::Scopes {
+                policies: Some(vec!["cheap".into()]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .unwrap();
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-fast",
+        false,
+        bearer(&slow_only),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(hits_beta.load(Ordering::SeqCst), 2);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
