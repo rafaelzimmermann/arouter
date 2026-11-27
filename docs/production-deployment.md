@@ -77,9 +77,12 @@ policy while updating the image.
   includes the `prometheus`/`grafana` services. They moved to the sibling
   `monitoring` repo as its own Compose project (`~/srv/monitoring`, deployed
   by its `scripts/production.sh`), taking the `arouter_prom-data` and
-  `arouter_grafana-data` volumes with it. The `grafana`/`prometheus` nginx
-  vhosts now return 410; Grafana is loopback-only (SSH tunnel). Backups of
-  the pre-split Compose file, nginx conf, and both volumes are in
+  `arouter_grafana-data` volumes with it. Grafana is proxied again by this
+  nginx at grafana.tmpfile42.cloud (anonymous **Viewer** instead of the old
+  Admin; the monitoring project's grafana joins the `arouter_default`
+  network via its `MONITORING_LAN=1` overlay). The `prometheus` vhost
+  returns 410 — Prometheus is loopback-only. Backups of the pre-split
+  Compose file, nginx conf, and both volumes are in
   `~/srv/backups/monitoring-split-20261127-*/`.
 
 The push of `f75a8c7` to `origin/main` completed and its GitHub CI workflow
