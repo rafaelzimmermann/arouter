@@ -10,10 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# sidecar host ports are overridable so the rig can run beside a
-# live observability stack on the same machine (review isolation)
-PROM_PORT="${RIG_PROM_PORT:-9090}"
-GRAF_PORT="${RIG_GRAF_PORT:-3300}"
+# Stub ports are overridable so independent rigs can run side by side.
 AITOP_PORT="${RIG_AITOP_PORT:-9100}"
 SA="${RIG_STUB_A_PORT:-9101}"; SB="${RIG_STUB_B_PORT:-9102}"
 SC="${RIG_STUB_C_PORT:-9103}"; SD="${RIG_STUB_D_PORT:-9104}"
@@ -47,10 +44,6 @@ code()  { head -1 /tmp/it-h | awk '{print $2}'; }
 hdr()   { tr -d '\r' < /tmp/it-h | awk -v h="x-arouter-$1:" 'tolower($1)==h{sub(/^[^ ]* /,"");print;exit}' ; }
 jqr()   { jq -r "$1" /tmp/it-b; }
 
-grafq() { # grafq <promql>: instant query through Grafana's datasource API
-  jq -n --arg e "$1" '{queries:[{refId:"a",datasource:{uid:"arouter-prom",type:"prometheus"},expr:$e,instant:true}],from:"now-15m",to:"now"}' \
-    | curl -sS -m 10 localhost:"$GRAF_PORT"/api/ds/query -H 'content-type: application/json' -d @-
-}
 mode() { curl -sS -m 10 -X POST "localhost:$2/__mode" -d "{\"mode\":\"$1\"}" >/dev/null; }
 aitop_mode() { curl -sS -m 10 -X POST "localhost:$AITOP_PORT/__mode" -d "{\"mode\":\"$1\"}" >/dev/null; sleep 3; }
 wait_window() { # wait_window <provider> <window> <pct>: poll until the window gauge reflects the fixture
@@ -251,29 +244,8 @@ check "unknown profile → 404"           '[ "$(code)" = 404 ]'
 req "$ALICE" /v1/chat/completions "$(printf "$CHAT" "Z9")" >/dev/null
 check "unknown grade → 4xx error"       '[ "$(code)" = 400 ] || [ "$(code)" = 404 ]'
 
-# ── 12. observability (prometheus + grafana sidecars) ─────────────────────
-say "observability"
-for i in $(seq 1 30); do
-  h=$(curl -sS -m 5 localhost:"$PROM_PORT"/api/v1/targets 2>/dev/null | jq -r '.data.activeTargets[]? | select(.labels.job=="arouter") | .health')
-  [ "$h" = up ] && break
-  sleep 1
-done
-check "prometheus target up" \
-  '[ "$(curl -sS -m 5 localhost:"$PROM_PORT"/api/v1/query --data-urlencode "query=up{job=\"arouter\"}" | jq -r ".data.result[0].value[1]")" = 1 ]'
-# instant sum after `fresh_arouter`'s mid-matrix restart (streaming +
-# failover + hot-reload sections all land after it) — stable across runs,
-# unlike the pre-restart peak
-check "matrix traffic captured" \
-  '[ "$(curl -sS -m 5 localhost:"$PROM_PORT"/api/v1/query --data-urlencode "query=sum(arouter_requests_total)" | jq -r ".data.result[0].value[1]" | awk "{print int(\$1)}")" -gt 3 ]'
-check "drain gauge scraped" \
-  '[ "$(curl -sS -m 5 localhost:"$PROM_PORT"/api/v1/query --data-urlencode "query=arouter_quota_drain_reset_secs" | jq -r ".data.result | length")" -gt 0 ]'
-check "grafana dashboard provisioned" \
-  '[ "$(curl -sS -m 5 localhost:"$GRAF_PORT"/api/dashboards/uid/arouter | jq -r ".dashboard.title")" = "arouter" ]'
-# /api/ds/query reports per-result HTTP status (200) on success
-check "grafana panel query: request rate" \
-  '[ "$(grafq "sum(rate(arouter_requests_total[2m]))" | jq -r ".results.a.status")" = 200 ]'
-check "grafana panel query: drain countdown" \
-  '[ "$(grafq "max by (provider) (arouter_quota_drain_reset_secs)" | jq -r ".results.a.status")" = 200 ]'
+# Monitoring stack checks live in the dedicated monitoring project.
+# Metrics exposition is still covered here and in tests/e2e.rs.
 
 # ── summary ───────────────────────────────────────────────────────────────
 printf '\n\033[1m%d passed, %d failed\033[0m\n' "$PASS" "$FAIL"

@@ -3,6 +3,10 @@
 Review scope: code quality, code organization, architecture.
 Reviewed: `src/` (all modules), `tests/`, CI, and project layout.
 
+Historical note: monitoring assets referenced below were subsequently extracted
+into the sibling `../monitoring` project. Dashboard and rule paths in this review
+refer to their locations at review time; arouter retains its metrics exporter.
+
 ---
 
 ## 1. Overall verdict

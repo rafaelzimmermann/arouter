@@ -24,7 +24,7 @@ If any of this sounds familiar:
 - **Never hang on a stalled upstream** — response-header, body-read, and SSE chunk-gap deadlines (`[timeouts]`, defaults 60s/120s) cut a stuck upstream and fail over to the next candidate; attempts per request are capped (`max_attempts`, default 3).
 - **Attribute everything** — per-caller keys give you usage, spend and budgets per person or per agent.
 
-v0.1 — battle-tested as a daily driver: routing all of the above through one daemon, with an htop-style live monitor, Prometheus metrics, a provisioned Grafana dashboard, and a 37-check black-box Docker test rig.
+v0.1 — battle-tested as a daily driver: routing all of the above through one daemon, with an htop-style live monitor, Prometheus metrics, and a black-box Docker test rig. Shared dashboards and monitoring infrastructure live in the sibling monitoring project.
 
 ## Quickstart
 
@@ -69,7 +69,7 @@ arouter monitor          # htop-style TUI: provider LEDs with reset countdowns,
                          # per-model quota bars, tok/s, 24h sparklines, spend
 ```
 
-`/metrics` speaks Prometheus (requests, tokens, $ spend, latency/TTFB histograms, quota windows, provider account balances, drain countdown, model health/cooldowns — with native `model`/`provider` labels on usage and latency series). Import [contrib/grafana-dashboard.json](contrib/grafana-dashboard.json), or run the whole stack (Prometheus also loads [alert/recording rules](contrib/observability/prometheus/rules/arouter.yml)):
+`/metrics` speaks Prometheus (requests, tokens, $ spend, latency/TTFB histograms, quota windows, provider account balances, drain countdown, model health/cooldowns — with native `model`/`provider` labels on usage and latency series). Grafana dashboards, Prometheus scraping, and alert/recording rules are maintained in the dedicated [monitoring project](../monitoring/README.md), independent of arouter's test rig.
 
 `arouter_requests_total` uses `status` for outcomes (`ok`, `upstream_error`, `exhausted`, …), not HTTP codes. `source_model` is the client request and `target_model` is the upstream model selected (`none` when routing exhausted); `event="request"` excludes individual retry attempts. Filter HTTP errors with `http_status`:
 
@@ -78,7 +78,9 @@ sum by (http_status) (rate(arouter_requests_total{event="request",http_status=~"
 ```
 
 ```sh
-docker compose -p arouter-obs -f contrib/observability/docker-compose.yml up -d --wait
+cd ../monitoring
+# For existing arouter-obs deployments, follow README.md's volume migration first.
+docker compose up -d --wait
 #   Grafana http://localhost:3300  ·  Prometheus http://localhost:9090
 ```
 
@@ -259,7 +261,7 @@ error; and JSON-schema keys Google's `Schema` type rejects (`$schema`,
 
 ## Integration tests
 
-A black-box Docker rig (`tests/integration/`) drives the real daemon against stub upstreams with runtime-flippable behavior (ok · stream · 500 · 429 · 400 · slow) and a fake quota feed — 37 checks covering the routing matrix: grade ladder and ranges, pool boundaries, quota-aware skips (hit counters prove an exhausted provider is never contacted), failover, budget 402 breakdowns, cross-pool fallback, SSE streaming, caller attribution, SIGHUP hot-reload, and the observability stack end-to-end.
+A black-box Docker rig (`tests/integration/`) drives the real daemon against stub upstreams with runtime-flippable behavior (ok · stream · 500 · 429 · 400 · slow) and a fake quota feed, covering the routing matrix: grade ladder and ranges, pool boundaries, quota-aware skips (hit counters prove an exhausted provider is never contacted), failover, budget 402 breakdowns, cross-pool fallback, SSE streaming, caller attribution, SIGHUP hot-reload, and metrics exposition. End-to-end Prometheus/Grafana checks live in `../monitoring/tests/arouter/`.
 
 ```sh
 cd tests/integration

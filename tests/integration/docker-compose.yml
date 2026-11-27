@@ -3,7 +3,7 @@
 # Isolation: no fixed project name (run.sh sets COMPOSE_PROJECT_NAME,
 # default arouter-it) and every host port is parameterized — defaults
 # below reproduce the historical map: arouter 3939 · stub-a..d admin
-# 9101..9104 · aitop 9100 · prometheus 9090 · grafana 3300.
+# 9101..9104 · aitop 9100. Monitoring lives in ../monitoring.
 
 x-stub: &stub
   build: ./stub
@@ -60,40 +60,3 @@ services:
       test: ["CMD", "curl", "-fsS", "http://localhost:3929/healthz"]
       interval: 2s
       timeout: 3s
-
-  prometheus:
-    # scrapes the arouter container (see prometheus.yml); host port for
-    # browsing + the run.sh observability checks
-    image: prom/prometheus:v3.6.0
-    restart: unless-stopped
-    command: ["--config.file=/etc/prometheus/prometheus.yml"]
-    volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ../../contrib/observability/prometheus/rules:/etc/prometheus/rules:ro
-    ports: ["${RIG_PROM_PORT:-9090}:9090"]
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
-      interval: 2s
-      timeout: 3s
-      retries: 15
-
-  grafana:
-    # anonymous Admin is rig-only convenience for the API smoke checks;
-    # the dashboard is auto-provisioned from contrib/grafana-dashboard.json
-    image: grafana/grafana:12.2.0
-    restart: unless-stopped
-    environment:
-      GF_AUTH_ANONYMOUS_ENABLED: "true"
-      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
-      GF_AUTH_DISABLE_LOGIN_FORM: "true"
-    volumes:
-      - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ../../contrib/grafana-dashboard.json:/var/lib/grafana/dashboards/arouter.json:ro
-    ports: ["${RIG_GRAF_PORT:-3300}:3000"]
-    depends_on:
-      prometheus: { condition: service_healthy }
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
