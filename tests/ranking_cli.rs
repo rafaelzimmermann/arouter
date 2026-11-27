@@ -575,14 +575,23 @@ fn rank_rollback_restores_history_and_revalidates_against_current_config() {
         serde_json::to_string(&restored).unwrap()
     );
 
-    // tampered history file (content id ≠ file name) → rejected
+    // Keep the snapshot structurally valid: this must reach the digest
+    // check, not fail earlier while parsing an input-bundle-shaped file.
+    let active_before = std::fs::read(state.join("rankings.auto.json")).unwrap();
+    let mut tampered_snapshot = history_entry.clone();
+    tampered_snapshot["selection"]["candidates"][0]["conservative_quality"] = json!(99.0);
     std::fs::write(
         history.join(format!("{coding_id}.json")),
-        serde_json::to_vec(&bundle("coding", 99.0)).unwrap(),
+        serde_json::to_vec(&tampered_snapshot).unwrap(),
     )
     .unwrap();
     let tampered = run(&["rank", "rollback", "--config", cfg, &coding_id]);
     assert!(!tampered.status.success());
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("snapshot id mismatch"));
+    assert_eq!(
+        std::fs::read(state.join("rankings.auto.json")).unwrap(),
+        active_before
+    );
 
     // config no longer knows the offering → rollback rejected before any
     // write (access/pricing checks still apply on rollback)
@@ -599,7 +608,7 @@ fn rank_rollback_restores_history_and_revalidates_against_current_config() {
     .unwrap();
     std::fs::write(
         history.join(format!("{coding_id}.json")),
-        serde_json::to_vec(&bundle("coding", 90.0)).unwrap(),
+        serde_json::to_vec(&history_entry).unwrap(),
     )
     .unwrap();
     let rejected = run(&[
@@ -610,6 +619,16 @@ fn rank_rollback_restores_history_and_revalidates_against_current_config() {
         &coding_id,
     ]);
     assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(error.contains("rollback rejected"), "{error}");
+    assert!(
+        error.contains("does not resolve to a configured offering"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(state.join("rankings.auto.json")).unwrap(),
+        active_before
+    );
     let still: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(state.join("rankings.auto.json")).unwrap())
             .unwrap();
