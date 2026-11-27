@@ -108,8 +108,8 @@ pub fn shadow_report(
 
     // per-model diagnostics resolved the same way activation resolves
     // them: candidate position → entry.model_ids position
-    let mut task_usd: BTreeMap<String, f64> = BTreeMap::new();
-    let mut refusal: BTreeMap<String, RefusalStats> = BTreeMap::new();
+    let mut task_usd = BTreeMap::new();
+    let mut refusal = BTreeMap::new();
     for (input, snapshot) in inputs.iter().zip(&snapshots) {
         let entry = table
             .routes()
@@ -127,12 +127,20 @@ pub fn shadow_report(
             let model_id = pos.and_then(|pos| entry.model_ids.get(pos));
             if let (Some(pos), Some(model_id)) = (pos, model_id) {
                 task_usd.insert(
-                    model_id.clone(),
+                    (
+                        snapshot.rules.use_case,
+                        snapshot.rules.policy,
+                        model_id.clone(),
+                    ),
                     snapshot.selection.candidates[pos].task_usd,
                 );
                 if let Some(rate) = candidate.evidence.measurements.unnecessary_refusal_rate {
                     refusal.insert(
-                        model_id.clone(),
+                        (
+                            snapshot.rules.use_case,
+                            snapshot.rules.policy,
+                            model_id.clone(),
+                        ),
                         RefusalStats {
                             rate,
                             samples: candidate.evidence.measurements.samples,
@@ -172,13 +180,18 @@ pub fn shadow_report(
         let legacy_pick = legacy.first().cloned().unwrap_or_default();
         let task_candidates: Vec<String> = entry.model_ids.clone();
         let task_pick = task_candidates.first().cloned();
-        let task_pick_usd = task_pick.as_ref().and_then(|id| task_usd.get(id).copied());
-        let legacy_usd = task_usd.get(&legacy_pick).copied();
+        let key = |id: &String| (*use_case, *policy, id.clone());
+        let task_pick_usd = task_pick
+            .as_ref()
+            .and_then(|id| task_usd.get(&key(id)).copied());
+        let legacy_usd = task_usd.get(&key(&legacy_pick)).copied();
         let cost_delta_usd = match (task_pick_usd, legacy_usd) {
             (Some(t), Some(l)) => Some(t - l),
             _ => None,
         };
-        let refusal_stats = task_pick.as_ref().and_then(|id| refusal.get(id).cloned());
+        let refusal_stats = task_pick
+            .as_ref()
+            .and_then(|id| refusal.get(&key(id)).cloned());
         routes.push(RouteShadow {
             route,
             pool: entry.pool.as_str().to_string(),

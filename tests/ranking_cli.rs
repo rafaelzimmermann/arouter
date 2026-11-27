@@ -772,6 +772,44 @@ fn rank_shadow_compares_task_routes_to_legacy_routing_read_only() {
         .map(|mut d| d.next().is_none())
         .unwrap_or(true));
 
+    // Shared models across routes must not share workload costs or refusal
+    // diagnostics. Exercise both input orders to catch last-write-wins bugs.
+    let reasoning = dir.join("reasoning.json");
+    let mut other = bundle(90.0, 80.0, None);
+    other["rules"]["use_case"] = json!("reasoning");
+    for candidate in other["candidates"].as_array_mut().unwrap() {
+        candidate["evidence"]["use_case"] = json!("reasoning");
+        candidate["usage"]["uncached_input_tokens"] = json!(10000);
+        candidate["usage"]["output_tokens"] = json!(10000);
+    }
+    std::fs::write(&reasoning, serde_json::to_vec(&other).unwrap()).unwrap();
+    for paths in [
+        [alpha_wins.to_str().unwrap(), reasoning.to_str().unwrap()],
+        [reasoning.to_str().unwrap(), alpha_wins.to_str().unwrap()],
+    ] {
+        let shadow = run(&["rank", "shadow", "--config", cfg, paths[0], paths[1]]);
+        assert!(
+            shadow.status.success(),
+            "{}",
+            String::from_utf8_lossy(&shadow.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&shadow.stdout).unwrap();
+        let routes = report["routes"].as_array().unwrap();
+        let coding = routes
+            .iter()
+            .find(|r| r["route"] == "arouter-coding-best")
+            .unwrap();
+        let reasoning = routes
+            .iter()
+            .find(|r| r["route"] == "arouter-reasoning-best")
+            .unwrap();
+        assert!((coding["task_pick_usd"].as_f64().unwrap() - 0.004).abs() < 1e-9);
+        assert!((reasoning["task_pick_usd"].as_f64().unwrap() - 0.04).abs() < 1e-9);
+        assert!((reasoning["cost_delta_usd"].as_f64().unwrap() - 0.02).abs() < 1e-9);
+        assert_eq!(coding["refusal"]["rate"], 0.05);
+        assert!(reasoning["refusal"].is_null());
+    }
+
     // agreement case: beta wins quality and legacy
     let shadow = run(&[
         "rank",
