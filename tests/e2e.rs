@@ -4423,8 +4423,10 @@ async fn token_use_case_and_policy_scopes() {
 /// Step 4 (plan §Runtime integration): activated task routes dispatch
 /// through the full existing filter chain, scopes narrow route
 /// selection, and `/v1/models` lists usable routes for their pool.
-#[tokio::test]
-async fn task_route_serving_scopes_and_listing() {
+/// Publish a `coding/best` rankings file for `cfg`'s mapped models
+/// (alpha quality 90, beta 80, both uncertainty 2, never stale) into
+/// `dir/rankings.auto.json`.
+fn write_coding_best_rankings(cfg: &Config, dir: &std::path::Path) {
     use arouter::ranking::compute::TaskUsage;
     use arouter::ranking::schema::{
         Confidence, EvaluationEvidence, EvidenceCoverage, EvidenceProvenance, EvidenceSourceKind,
@@ -4434,40 +4436,7 @@ async fn task_route_serving_scopes_and_listing() {
     use arouter::ranking::snapshot::Snapshot;
     use std::collections::BTreeMap;
 
-    let dir = std::env::temp_dir().join(format!("arouter-rank-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let (up_alpha, hits_alpha) = counting_good().await;
-    let (up_beta, hits_beta) = counting_good().await;
-    let mut cfg = Config::default();
-    cfg.server.state_dir = dir.to_str().unwrap().into();
-    cfg.models = vec![
-        model("p/alpha", "A", &["ondemand"], &up_alpha, 1.0, (2.0, 4.0)),
-        model("p/beta", "A", &["ondemand"], &up_beta, 1.0, (1.0, 2.0)),
-    ];
-    for (model_id, canonical, price) in [
-        ("p/alpha", "canon/alpha", 2.0),
-        ("p/beta", "canon/beta", 1.0),
-    ] {
-        cfg.ranking
-            .models
-            .push(arouter::config::RankingModelConfig {
-                model_id: model_id.into(),
-                canonical_id: canonical.into(),
-                account_ref: "acct-1".into(),
-                revision: None,
-                reasoning_effort: None,
-                quantization: None,
-                evaluation_setup: "setup-v1".into(),
-                input_per_mtok: Some(price),
-                output_per_mtok: Some(price),
-            });
-    }
-
-    // build one `best` snapshot (quality order: alpha 88 > beta 78) and
-    // publish it as the activated rankings file
-    let offerings = arouter::ranking::provider::from_config(&cfg).unwrap();
+    let offerings = arouter::ranking::provider::from_config(cfg).unwrap();
     let usage = TaskUsage {
         profile_version: "w1".into(),
         uncached_input_tokens: 1000,
@@ -4535,6 +4504,43 @@ async fn task_route_serving_scopes_and_listing() {
         serde_json::json!({"schema_version": 1, "routes": [snapshot]}).to_string(),
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn task_route_serving_scopes_and_listing() {
+    let dir = std::env::temp_dir().join(format!("arouter-rank-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (up_alpha, hits_alpha) = counting_good().await;
+    let (up_beta, hits_beta) = counting_good().await;
+    let mut cfg = Config::default();
+    cfg.server.state_dir = dir.to_str().unwrap().into();
+    cfg.models = vec![
+        model("p/alpha", "A", &["ondemand"], &up_alpha, 1.0, (2.0, 4.0)),
+        model("p/beta", "A", &["ondemand"], &up_beta, 1.0, (1.0, 2.0)),
+    ];
+    for (model_id, canonical, price) in [
+        ("p/alpha", "canon/alpha", 2.0),
+        ("p/beta", "canon/beta", 1.0),
+    ] {
+        cfg.ranking
+            .models
+            .push(arouter::config::RankingModelConfig {
+                model_id: model_id.into(),
+                canonical_id: canonical.into(),
+                account_ref: "acct-1".into(),
+                revision: None,
+                reasoning_effort: None,
+                quantization: None,
+                evaluation_setup: "setup-v1".into(),
+                input_per_mtok: Some(price),
+                output_per_mtok: Some(price),
+            });
+    }
+
+    // publish the activated rankings file for this config's mappings
+    write_coding_best_rankings(&cfg, &dir);
 
     // disabled → fail closed, no serving change
     let mut off = cfg.clone();
@@ -4637,5 +4643,180 @@ async fn task_route_serving_scopes_and_listing() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Plan §Validation and acceptance: task aliases cannot bypass grade,
+/// pool, profile, caller, or token restrictions; paid fallback still
+/// requires explicit permission — and even with it granted, a task
+/// route's candidates stay inside the activated pool.
+#[tokio::test]
+async fn task_route_migration_safety() {
+    let dir = std::env::temp_dir().join(format!("arouter-rank-safety-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (up_alpha, hits_alpha) = counting_good().await;
+    let (up_beta, _hits_beta) = counting_good().await;
+    let (up_local, hits_local) = counting_good().await;
+    let mut cfg = Config::default();
+    cfg.server.state_dir = dir.to_str().unwrap().into();
+    cfg.ranking.task_routes = true;
+    cfg.models = vec![
+        model("p/alpha", "A", &["ondemand"], &up_alpha, 1.0, (2.0, 4.0)),
+        model("p/beta", "A", &["ondemand"], &up_beta, 1.0, (1.0, 2.0)),
+        model("p/localb", "B", &["quota"], &up_local, 1.0, (0.0, 0.0)),
+    ];
+    for (model_id, canonical, price) in [
+        ("p/alpha", "canon/alpha", 2.0),
+        ("p/beta", "canon/beta", 1.0),
+    ] {
+        cfg.ranking
+            .models
+            .push(arouter::config::RankingModelConfig {
+                model_id: model_id.into(),
+                canonical_id: canonical.into(),
+                account_ref: "acct-1".into(),
+                revision: None,
+                reasoning_effort: None,
+                quantization: None,
+                evaluation_setup: "setup-v1".into(),
+                input_per_mtok: Some(price),
+                output_per_mtok: Some(price),
+            });
+    }
+    write_coding_best_rankings(&cfg, &dir);
+
+    // 1. token grade scope intersects: a B-only token gets NOTHING from
+    // an A-grade route — exhaustion, and the B-grade quota model is
+    // never contacted (task candidates are pool-bound to ondemand)
+    let t = test_app(cfg.clone());
+    let (_, tok) = t
+        .tokens
+        .create(
+            "b-only",
+            arouter::tokens::Scopes {
+                grades: Some(vec!["B".into()]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .unwrap();
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-best",
+        false,
+        bearer(&tok),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = body_string(resp).await;
+    assert!(body.contains("arouter_exhausted"), "{body}");
+    assert_eq!(hits_alpha.load(Ordering::SeqCst), 0);
+    assert_eq!(hits_local.load(Ordering::SeqCst), 0);
+
+    // 2. token pool scope: a quota-only token cannot reach the ondemand
+    // route — exhaustion, no contact
+    let (_, tok) = t
+        .tokens
+        .create(
+            "quota-only",
+            arouter::tokens::Scopes {
+                pools: Some(vec!["quota".into()]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .unwrap();
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-best",
+        false,
+        bearer(&tok),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(hits_alpha.load(Ordering::SeqCst), 0);
+
+    // 3. paid fallback requires explicit permission — and even GRANTED
+    // (cross_pool = ["local"]), a task route never escapes its pool:
+    // with both route upstreams failing, the local model is untouched
+    // and the request exhausts
+    let up_500 = bad_500().await;
+    let mut failing = cfg.clone();
+    failing.models[0].base_url = up_500.clone();
+    failing.models[1].base_url = up_500;
+    failing
+        .routing
+        .fallback
+        .cross_pool
+        .get_or_insert_with(Vec::new)
+        .push("local".into());
+    // re-map the failing upstreams' ranking entries still resolve (same ids)
+    write_coding_best_rankings(&failing, &dir);
+    let t = test_app(failing);
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-best",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(hits_local.load(Ordering::SeqCst), 0);
+
+    // 4. budget guard: a per-request pool cap denies before dispatch
+    let mut tiny = cfg.clone();
+    tiny.pool.insert(
+        "ondemand".into(),
+        arouter::config::PoolConfig {
+            preference: String::new(),
+            budget: Some(arouter::config::BudgetConfig {
+                per_request_usd: 1e-9,
+                ..Default::default()
+            }),
+        },
+    );
+    write_coding_best_rankings(&tiny, &dir);
+    let t = test_app(tiny);
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-best",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    let body = body_string(resp).await;
+    assert!(body.contains("\"layer\":\"pool\""), "{body}");
+
+    // 5. caller cap stacks below the pool layer (tightest wins)
+    let mut frugal = cfg;
+    frugal.callers = vec![CallerConfig {
+        budget_usd_day: Some(1e-9),
+        name: "frugal".into(),
+        project: None,
+        key: Some("key:k-frugal".into()),
+    }];
+    write_coding_best_rankings(&frugal, &dir);
+    let t = test_app(frugal);
+    let mut h = HeaderMap::new();
+    h.insert("authorization", "Bearer k-frugal".parse().unwrap());
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-best",
+        false,
+        h,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    let body = body_string(resp).await;
+    assert!(body.contains("\"layer\":\"caller\""), "{body}");
+
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -499,6 +499,19 @@ test covers disabled/enabled serving, first-candidate dispatch with hit
 counters, unknown routes, pool-scoped listing, token scope 403, corrupt-file
 degradation, and unchanged legacy grade routing.
 
+A migration-safety e2e test now proves the plan's acceptance items: a
+B-grade-scoped token gets 429 exhaustion from an A-grade route (never the
+B-grade quota model), a quota-pool-scoped token cannot reach the ondemand
+route, cross-pool fallback granted in config still never lets a task route
+escape its activated pool (candidates are pool-bound — failing routes exhaust
+rather than leak), and stacked pool/caller budget caps deny with 402 before
+dispatch. Step 4's runtime scope is complete; shadow operation (step 5) and
+automatic weekly activation (step 6) remain.
+
+Open step-4 follow-ups: task-route entries in `/status.json` and metrics
+counters; `arouter rank apply`-style publication tooling (currently the
+rankings file is operator-assembled from `rank build` output).
+
 ## Validation and acceptance
 
 - Identical normalized inputs and scoring versions produce identical rankings.
