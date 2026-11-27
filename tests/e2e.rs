@@ -4404,9 +4404,9 @@ async fn token_use_case_and_policy_scopes() {
         serde_json::json!(["balanced", "best"])
     );
 
-    // task routes are not routable yet (step 4 runtime pending): the id
-    // falls through to the grade parser. It must fail without serving —
-    // a use-case-scoped token gains nothing by asking for a task alias.
+    // task routes now parse before grade matching: with no activated
+    // route (ranking.task_routes off) the request fails closed as an
+    // unknown task route — still no serving, no scope leakage
     let resp = post_chat(
         &t.app,
         "/ondemand/v1/chat/completions",
@@ -4415,7 +4415,227 @@ async fn token_use_case_and_policy_scopes() {
         bearer(&tok),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let body = body_string(resp).await;
-    assert!(body.contains("unknown_grade"), "{body}");
+    assert!(body.contains("unknown_task_route"), "{body}");
+}
+
+/// Step 4 (plan §Runtime integration): activated task routes dispatch
+/// through the full existing filter chain, scopes narrow route
+/// selection, and `/v1/models` lists usable routes for their pool.
+#[tokio::test]
+async fn task_route_serving_scopes_and_listing() {
+    use arouter::ranking::compute::TaskUsage;
+    use arouter::ranking::schema::{
+        Confidence, EvaluationEvidence, EvidenceCoverage, EvidenceProvenance, EvidenceSourceKind,
+        EvidenceSubject, Measurements, Score, UseCase,
+    };
+    use arouter::ranking::select::{Candidate, SelectionRules};
+    use arouter::ranking::snapshot::Snapshot;
+    use std::collections::BTreeMap;
+
+    let dir = std::env::temp_dir().join(format!("arouter-rank-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (up_alpha, hits_alpha) = counting_good().await;
+    let (up_beta, hits_beta) = counting_good().await;
+    let mut cfg = Config::default();
+    cfg.server.state_dir = dir.to_str().unwrap().into();
+    cfg.models = vec![
+        model("p/alpha", "A", &["ondemand"], &up_alpha, 1.0, (2.0, 4.0)),
+        model("p/beta", "A", &["ondemand"], &up_beta, 1.0, (1.0, 2.0)),
+    ];
+    for (model_id, canonical, price) in [
+        ("p/alpha", "canon/alpha", 2.0),
+        ("p/beta", "canon/beta", 1.0),
+    ] {
+        cfg.ranking
+            .models
+            .push(arouter::config::RankingModelConfig {
+                model_id: model_id.into(),
+                canonical_id: canonical.into(),
+                account_ref: "acct-1".into(),
+                revision: None,
+                reasoning_effort: None,
+                quantization: None,
+                evaluation_setup: "setup-v1".into(),
+                input_per_mtok: Some(price),
+                output_per_mtok: Some(price),
+            });
+    }
+
+    // build one `best` snapshot (quality order: alpha 88 > beta 78) and
+    // publish it as the activated rankings file
+    let offerings = arouter::ranking::provider::from_config(&cfg).unwrap();
+    let usage = TaskUsage {
+        profile_version: "w1".into(),
+        uncached_input_tokens: 1000,
+        cached_input_tokens: 0,
+        output_tokens: 1000,
+        other_units: BTreeMap::new(),
+    };
+    let evidence: Vec<_> = offerings
+        .iter()
+        .zip([90.0, 80.0])
+        .map(|(offering, value)| EvaluationEvidence {
+            subject: EvidenceSubject::for_offering(offering),
+            use_case: UseCase::Coding,
+            source: "suite".into(),
+            source_kind: EvidenceSourceKind::LocalEvaluation,
+            recipe_version: "v1".into(),
+            measurements: Measurements {
+                quality: Some(Score {
+                    value,
+                    uncertainty: Some(2.0),
+                }),
+                samples: 30,
+                ..Default::default()
+            },
+            coverage: Some(EvidenceCoverage {
+                evaluated: 30,
+                required: 30,
+            }),
+            provenance: Some(EvidenceProvenance {
+                source_revision: "r1".into(),
+                artifact_ref: "art-1".into(),
+                raw_results: vec![],
+            }),
+            observed_at_unix: 0,
+            confidence: Confidence::High,
+        })
+        .collect();
+    let rules = SelectionRules {
+        use_case: UseCase::Coding,
+        policy: arouter::ranking::schema::SelectionPolicy::Best,
+        pool: arouter::config::Pool::Ondemand,
+        source: "suite".into(),
+        recipe_version: "v1".into(),
+        workload_version: "w1".into(),
+        now: 0,
+        max_evidence_age_secs: u64::MAX,
+        max_price_age_secs: u64::MAX,
+        min_samples: 10,
+        quality_floor: 50.0,
+        quality_gap: 5.0,
+        max_task_usd: f64::MAX,
+    };
+    let candidates: Vec<_> = offerings
+        .iter()
+        .zip(&evidence)
+        .map(|(offering, evidence)| Candidate {
+            offering,
+            evidence,
+            usage: &usage,
+        })
+        .collect();
+    let snapshot = Snapshot::build(&candidates, &rules).unwrap();
+    std::fs::write(
+        dir.join("rankings.auto.json"),
+        serde_json::json!({"schema_version": 1, "routes": [snapshot]}).to_string(),
+    )
+    .unwrap();
+
+    // disabled → fail closed, no serving change
+    let mut off = cfg.clone();
+    off.ranking.task_routes = false;
+    let t = test_app(off);
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-best",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(body_string(resp).await.contains("unknown_task_route"));
+
+    // enabled → the policy's first candidate serves; the second is never
+    // contacted (failover is failure-driven, not round-robin)
+    let mut on = cfg.clone();
+    on.ranking.task_routes = true;
+    let t = test_app(on);
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-best",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+    assert_eq!(hstr(&resp, "x-arouter-upstream"), "p/alpha");
+    drop(resp.into_body().collect().await.unwrap());
+    assert_eq!(hits_alpha.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_beta.load(Ordering::SeqCst), 0);
+
+    // unknown route (no cheap snapshot published) → 404
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-cheap",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // /v1/models advertises the route on its pool only
+    let resp = web_get(&t.app, "/ondemand/v1/models", HeaderMap::new()).await;
+    let listed = body_string(resp).await;
+    assert!(listed.contains("arouter-coding-best"), "{listed}");
+    let resp = web_get(&t.app, "/v1/models", HeaderMap::new()).await;
+    let listed = body_string(resp).await;
+    assert!(!listed.contains("arouter-coding-best"), "{listed}");
+
+    // token use-case scope narrows at request time (403, upstream untouched)
+    let (_, tok) = t
+        .tokens
+        .create(
+            "vision-only",
+            arouter::tokens::Scopes {
+                use_cases: Some(vec!["vision".into()]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .unwrap();
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-best",
+        false,
+        bearer(&tok),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(body_string(resp).await.contains("arouter_scope"));
+    assert_eq!(hits_alpha.load(Ordering::SeqCst), 1);
+
+    // corrupt file → fail closed to no routes, serving stays up
+    std::fs::write(dir.join("rankings.auto.json"), b"not json").unwrap();
+    let mut broken = cfg.clone();
+    broken.ranking.task_routes = true;
+    let t = test_app(broken);
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "arouter-coding-best",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // legacy grade routing is unaffected by the ranking failure
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "A",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

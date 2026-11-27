@@ -7,7 +7,35 @@ use super::schema::{SelectionPolicy, TaskRoute, UseCase};
 use super::select::validate_rules;
 use super::snapshot::{Snapshot, SCHEMA_VERSION, SCORING_VERSION};
 use crate::config::{Config, Pool};
+use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::path::Path;
+
+/// On-disk activated rankings: `{state_dir}/rankings.auto.json` (plan
+/// §Weekly refresh). Snapshots only — no credentials, prompts, or raw
+/// artifacts. Hashes detect content changes; they are not signatures.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RankingsFile {
+    schema_version: u32,
+    routes: Vec<Snapshot>,
+}
+
+/// Load and structurally validate the rankings file. Bounded (16 MiB) and
+/// sanitized — error messages never echo file contents.
+pub fn load_rankings_file(path: &Path) -> Result<Vec<Snapshot>, String> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let bytes = std::fs::read(path).map_err(|_| "rankings file unreadable".to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("rankings file exceeds 16 MiB".into());
+    }
+    let file: RankingsFile = serde_json::from_slice(&bytes)
+        .map_err(|_| "rankings file is invalid JSON/schema".to_string())?;
+    if file.schema_version != 1 {
+        return Err("rankings file schema version is not 1".into());
+    }
+    Ok(file.routes)
+}
 
 /// One activated route: the pool it selects within plus the ordered
 /// model ids (config `[[models]]` ids, in snapshot policy order).
@@ -26,57 +54,108 @@ pub struct RouteTable {
 }
 
 impl RouteTable {
-    /// `cfg` supplies the offering identity mappings; each snapshot must be
-    /// a selection the current scoring versions would still accept, and
-    /// every ranked candidate must resolve to exactly one configured model.
-    /// Unresolvable or duplicate references reject the whole table: a
-    /// partial activation could route on stale or wrong identity data.
-    pub fn build(cfg: &Config, snapshots: &[Snapshot]) -> Result<Self, String> {
+    /// Resolve one snapshot to a route entry against the offering→model
+    /// map. Shared by the strict and filtering builders.
+    fn build_one(
+        model_ids: &BTreeMap<String, String>,
+        snapshot: &Snapshot,
+    ) -> Result<((UseCase, SelectionPolicy), RouteEntry), String> {
+        if snapshot.schema_version != SCHEMA_VERSION || snapshot.scoring_version != SCORING_VERSION
+        {
+            return Err("snapshot schema or scoring version mismatch".into());
+        }
+        let key = (snapshot.rules.use_case, snapshot.rules.policy);
+        validate_rules(&snapshot.rules)?;
+        let mut resolved = Vec::new();
+        for candidate in &snapshot.selection.candidates {
+            let model_id = model_ids.get(&candidate.offering_id).ok_or_else(|| {
+                "snapshot candidate does not resolve to a configured offering".to_string()
+            })?;
+            resolved.push(model_id.clone());
+        }
+        if resolved
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != resolved.len()
+        {
+            return Err("snapshot resolves duplicate model ids".into());
+        }
+        Ok((
+            key,
+            RouteEntry {
+                pool: snapshot.rules.pool,
+                model_ids: resolved,
+            },
+        ))
+    }
+
+    fn offering_map(cfg: &Config) -> Result<BTreeMap<String, String>, String> {
         let mut model_ids = BTreeMap::new();
         for (offering, model_id) in super::provider::from_config_with_refs(cfg)? {
             if model_ids.insert(offering.id(), model_id).is_some() {
                 return Err("duplicate offering identity in config mappings".into());
             }
         }
+        Ok(model_ids)
+    }
+
+    /// `cfg` supplies the offering identity mappings; each snapshot must be
+    /// a selection the current scoring versions would still accept, and
+    /// every ranked candidate must resolve to exactly one configured model.
+    /// Unresolvable or duplicate references reject the whole table: a
+    /// partial activation could route on stale or wrong identity data.
+    pub fn build(cfg: &Config, snapshots: &[Snapshot]) -> Result<Self, String> {
+        let model_ids = Self::offering_map(cfg)?;
         let mut routes = BTreeMap::new();
         for snapshot in snapshots {
-            if snapshot.schema_version != SCHEMA_VERSION
-                || snapshot.scoring_version != SCORING_VERSION
-            {
-                return Err("snapshot schema or scoring version mismatch".into());
-            }
-            let key = (snapshot.rules.use_case, snapshot.rules.policy);
-            validate_rules(&snapshot.rules)?;
+            let (key, entry) = Self::build_one(&model_ids, snapshot)?;
             if routes.contains_key(&key) {
                 return Err(format!(
                     "duplicate activated route {}-{}",
                     snapshot.rules.use_case, snapshot.rules.policy
                 ));
             }
-            let mut resolved = Vec::new();
-            for candidate in &snapshot.selection.candidates {
-                let model_id = model_ids.get(&candidate.offering_id).ok_or_else(|| {
-                    "snapshot candidate does not resolve to a configured offering".to_string()
-                })?;
-                resolved.push(model_id.clone());
-            }
-            if resolved
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != resolved.len()
-            {
-                return Err("snapshot resolves duplicate model ids".into());
-            }
-            routes.insert(
-                key,
-                RouteEntry {
-                    pool: snapshot.rules.pool,
-                    model_ids: resolved,
-                },
-            );
+            routes.insert(key, entry);
         }
         Ok(Self { routes })
+    }
+
+    /// Runtime activation: per-route fail-closed. A route whose snapshot no
+    /// longer validates or whose offerings no longer resolve (e.g. an
+    /// overlay-disabled model) is dropped with a reason — hard
+    /// ineligibility takes effect immediately — while unaffected routes
+    /// stay active. Duplicated routes keep the FIRST occurrence and drop
+    /// later ones (deterministic input order).
+    pub fn build_filtering(cfg: &Config, snapshots: &[Snapshot]) -> (Self, Vec<String>) {
+        let model_ids = match Self::offering_map(cfg) {
+            Ok(map) => map,
+            Err(e) => {
+                return (
+                    Self::default(),
+                    vec![format!("ranking: activation rejected: {e}")],
+                )
+            }
+        };
+        let mut routes = BTreeMap::new();
+        let mut dropped = Vec::new();
+        for snapshot in snapshots {
+            match Self::build_one(&model_ids, snapshot) {
+                Ok((key, entry)) => {
+                    if routes.insert(key, entry).is_some() {
+                        dropped.push(format!(
+                            "ranking: duplicate route {}-{} dropped",
+                            key.0, key.1
+                        ));
+                    }
+                }
+                Err(e) => dropped.push(format!(
+                    "ranking: route {}-{} dropped: {}",
+                    snapshot.rules.use_case, snapshot.rules.policy, e
+                )),
+            }
+        }
+        (Self { routes }, dropped)
     }
 
     /// Ordered model ids for a task route, or `None` when no activated

@@ -262,6 +262,13 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct RankingConfig {
     pub models: Vec<RankingModelConfig>,
+    /// Opt-in task-route serving (plan §Runtime integration): load
+    /// `{state_dir}/rankings.auto.json` at (re)build and resolve
+    /// `arouter-<use-case>-<policy>` requests through it. Default off —
+    /// absent file or invalid snapshots fail closed to no routes with
+    /// diagnostics in `/status.json`; legacy grade/group routing is
+    /// unaffected either way.
+    pub task_routes: bool,
 }
 
 /// Explicit identity mapping for a configured model. Prices are separate

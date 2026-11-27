@@ -482,6 +482,23 @@ unknown routes, duplicates, stale versions, orphan offerings, and
 security/invalid-rule rejection. Runtime loading, `handle_chat` wiring, and
 `/v1/models` listing are the next increment.
 
+Runtime wiring is now implemented: `ranking.task_routes = true` (default off)
+loads `{state_dir}/rankings.auto.json` at every Runtime (re)build through
+`build_filtering` — per-route fail-closed with diagnostics surfaced in
+`/status.json` overlay errors, never a serving failure. Task-route ids parse
+BEFORE group matching (reserved namespace, so a group id cannot shadow one
+with a 400); unknown routes 404 `unknown_task_route`. The activated route's
+pool is authoritative; candidate order is the policy order fed through the
+UNCHANGED filter chain (scopes → health → context → capabilities → quota →
+local boosts) with policy position as the primary rank, so quota/residency
+ordering refines within the policy order, never across it. Token
+use-case/policy scopes gate requests with 403; legacy pools/grades scopes and
+group-glob scopes keep applying exactly as before. `/v1/models` advertises
+activated routes on their pool when at least one candidate is visible. An e2e
+test covers disabled/enabled serving, first-candidate dispatch with hit
+counters, unknown routes, pool-scoped listing, token scope 403, corrupt-file
+degradation, and unchanged legacy grade routing.
+
 ## Validation and acceptance
 
 - Identical normalized inputs and scoring versions produce identical rankings.

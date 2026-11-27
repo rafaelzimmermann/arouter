@@ -81,6 +81,10 @@ pub struct Runtime {
     /// E10c overlay diagnostics — what the overlay disabled and which
     /// entries were rejected (surfaced in `/status.json`).
     pub overlay: Arc<crate::overlay::Diag>,
+    /// Activated task routes (`ranking.task_routes`, plan §Runtime
+    /// integration). Empty when disabled or when activation failed —
+    /// failures are diagnostics, never serving errors.
+    pub task_routes: Arc<crate::ranking::activation::RouteTable>,
 }
 
 impl Runtime {
@@ -104,6 +108,27 @@ impl Runtime {
         let mut cfg = base.clone();
         let mut diag = overlay.apply(&mut cfg);
         let apply_errors = std::mem::take(&mut diag.errors);
+        let mut load_errors = load_errors;
+        // Task-route activation (plan §Runtime integration): fail closed to
+        // an empty table with diagnostics — ranking problems must never
+        // interrupt serving or legacy routing.
+        let task_routes = if cfg.ranking.task_routes {
+            let path = std::path::Path::new(&cfg.server.state_dir).join("rankings.auto.json");
+            match crate::ranking::activation::load_rankings_file(&path) {
+                Ok(snapshots) => {
+                    let (table, dropped) =
+                        crate::ranking::activation::RouteTable::build_filtering(&cfg, &snapshots);
+                    load_errors.extend(dropped);
+                    Arc::new(table)
+                }
+                Err(e) => {
+                    load_errors.push(format!("ranking: {e} (path: {})", path.display()));
+                    Arc::new(crate::ranking::activation::RouteTable::default())
+                }
+            }
+        } else {
+            Arc::new(crate::ranking::activation::RouteTable::default())
+        };
         diag.errors = load_errors.into_iter().chain(apply_errors).collect();
         let registry =
             Arc::new(Registry::from_config(&cfg, keys).map_err(|e| e.context("registry"))?);
@@ -121,6 +146,7 @@ impl Runtime {
             quota_harvest: Arc::new(quota_harvest),
             quota_sources: Arc::new(quota_sources),
             overlay: Arc::new(diag),
+            task_routes,
         })
     }
 }

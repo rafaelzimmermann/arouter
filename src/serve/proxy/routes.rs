@@ -609,6 +609,10 @@ struct CandidateQuery<'a> {
     group: Option<(&'a Group, crate::grades::GradeRequest)>,
     req: &'a crate::grades::GradeRequest,
     direct_model: Option<&'a Model>,
+    /// Activated task-route model ids in policy order (plan §Runtime
+    /// integration). Presence replaces grade/group candidate ordering;
+    /// every downstream filter still applies unchanged.
+    task_order: Option<&'a [String]>,
     scopes: Option<&'a crate::tokens::Scopes>,
     required: crate::capabilities::Capabilities,
     est: &'a quota::RequestEstimate,
@@ -635,10 +639,26 @@ impl<'a> CandidateSet<'a> {
         qstate: &quota::QuotaState,
     ) -> Self {
         let reg = &rt.registry;
-        let mut considered = match &q.group {
-            Some((g, greq)) if pool == q.origin_pool => reg.group_attempt_list(q.profile, g, greq),
-            Some((g, greq)) => reg.group_fallback_list(q.profile, g, greq, pool),
-            None => reg.attempt_list(q.profile, pool, q.req),
+        let mut considered = if let Some(order) = q.task_order {
+            // Task route: the activated policy order IS the candidate list.
+            // Pool membership and profile visibility are hard gates (an
+            // entry whose model left the pool/profile is skipped, not
+            // re-ordered); every later filter (scopes/health/context/
+            // capabilities/quota) applies exactly as for grade routing.
+            order
+                .iter()
+                .filter_map(|id| reg.models.iter().find(|m| &m.id == id))
+                .filter(|m| m.pools.iter().any(|p| p.as_str() == pool))
+                .filter(|m| reg.visible(m, q.profile))
+                .collect()
+        } else {
+            match &q.group {
+                Some((g, greq)) if pool == q.origin_pool => {
+                    reg.group_attempt_list(q.profile, g, greq)
+                }
+                Some((g, greq)) => reg.group_fallback_list(q.profile, g, greq, pool),
+                None => reg.attempt_list(q.profile, pool, q.req),
+            }
         };
         if let Some(target) = q.direct_model {
             considered.retain(|m| m.id == target.id);
@@ -673,15 +693,25 @@ impl<'a> CandidateSet<'a> {
             }
             true
         };
-        let effective_ranks: std::collections::BTreeMap<&str, usize> = reg
-            .models
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| match &q.group {
-                Some((g, _)) => reg.group_rank(g, i).map(|rank| (m.id.as_str(), rank)),
-                None => Some((m.id.as_str(), m.grade_rank)),
-            })
-            .collect();
+        let effective_ranks: std::collections::BTreeMap<&str, usize> =
+            if let Some(order) = q.task_order {
+                // policy position = rank: quota ordering then refines WITHIN
+                // the policy order, never across it
+                order
+                    .iter()
+                    .enumerate()
+                    .map(|(position, id)| (id.as_str(), position))
+                    .collect()
+            } else {
+                reg.models
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| match &q.group {
+                        Some((g, _)) => reg.group_rank(g, i).map(|rank| (m.id.as_str(), rank)),
+                        None => Some((m.id.as_str(), m.grade_rank)),
+                    })
+                    .collect()
+            };
         let rank = |m: &Model| {
             effective_ranks
                 .get(m.id.as_str())
@@ -851,46 +881,74 @@ async fn handle_chat(
     // delegates to the whole ladder. Group ids may contain `-`, so match
     // by exact id first, then `{id}-{grade}`. No group match → the legacy
     // surface: a plain grade token on the path pool.
-    let group_sel: Option<(&crate::registry::Group, crate::grades::GradeRequest)> = {
-        let mut found = None;
-        for g in &reg.groups {
-            if raw_model == g.id {
-                found = Some((g, g.ladder.whole_ladder_request()));
-                break;
+    // Task routes (plan §Runtime integration): `arouter-<use-case>-<policy>`
+    // resolves through the ACTIVATED ranking table. The namespace is
+    // reserved and parsed BEFORE group matching (a group id like
+    // `arouter-security` must not shadow `arouter-security-investigation-best`
+    // with a 400), and before direct/grade matching. Unknown routes fail
+    // closed like unknown grades.
+    let task_entry = match crate::ranking::schema::TaskRoute::parse(&raw_model) {
+        Some(route) => match rt.task_routes.resolve(&route) {
+            Some(entry) => Some((route, entry)),
+            None => {
+                return wire_error(
+                    wire,
+                    404,
+                    "unknown_task_route",
+                    format!(
+                        "model {raw_model:?}: no activated ranking route \
+                         (enable ranking.task_routes and publish rankings.auto.json)"
+                    ),
+                )
             }
-            if let Some(gp) = raw_model.strip_prefix(&format!("{}-", g.id)) {
-                match g.ladder.parse_request(gp) {
-                    Some(r) => found = Some((g, r)),
-                    None => {
-                        return wire_error(
-                            wire,
-                            400,
-                            "unknown_grade",
-                            format!(
-                                "model {raw_model:?}: {gp:?} is not a grade of group {} ({})",
-                                g.id,
-                                g.ladder.list()
-                            ),
-                        )
-                    }
-                }
-                break;
-            }
-        }
-        found
+        },
+        None => None,
     };
+    let group_sel: Option<(&crate::registry::Group, crate::grades::GradeRequest)> =
+        if task_entry.is_some() {
+            None
+        } else {
+            let mut found = None;
+            for g in &reg.groups {
+                if raw_model == g.id {
+                    found = Some((g, g.ladder.whole_ladder_request()));
+                    break;
+                }
+                if let Some(gp) = raw_model.strip_prefix(&format!("{}-", g.id)) {
+                    match g.ladder.parse_request(gp) {
+                        Some(r) => found = Some((g, r)),
+                        None => {
+                            return wire_error(
+                                wire,
+                                400,
+                                "unknown_grade",
+                                format!(
+                                    "model {raw_model:?}: {gp:?} is not a grade of group {} ({})",
+                                    g.id,
+                                    g.ladder.list()
+                                ),
+                            )
+                        }
+                    }
+                    break;
+                }
+            }
+            found
+        };
     // Exact upstream ids are also accepted as a model selector. This is
     // useful for callers that explicitly want a provider such as
     // `codex/gpt-6-astra`; it still goes through the same pool, profile,
     // quota, health, context, and budget gates as grade/group routing.
-    let direct_model = if group_sel.is_none() {
+    let direct_model = if group_sel.is_none() && task_entry.is_none() {
         reg.direct_model(&raw_model)
     } else {
         None
     };
-    let pool: &str = match &group_sel {
-        Some((g, _)) => g.pool.unwrap_or(crate::config::Pool::Quota).as_str(),
-        None => pool,
+    let pool: &str = match (&task_entry, &group_sel) {
+        // the activated route's pool is authoritative, like a group's
+        (Some((_, entry)), _) => entry.pool.as_str(),
+        (_, Some((g, _))) => g.pool.unwrap_or(crate::config::Pool::Quota).as_str(),
+        _ => pool,
     };
     let req = match &group_sel {
         Some((_, greq)) => *greq,
@@ -899,6 +957,10 @@ async fn handle_chat(
             floor: Some(direct_model.unwrap().grade_rank),
             whole_ladder: false,
         },
+        // task routes span the ladder: policy ordering (via CandidateQuery)
+        // replaces grade ordering; the whole-ladder request keeps serving
+        // labels neutral (no "degraded" grade claims on policy choices)
+        _ if task_entry.is_some() => reg.ladder.whole_ladder_request(),
         None => match reg.ladder.parse_request(&raw_model) {
             Some(r) => r,
             None => {
@@ -925,9 +987,9 @@ async fn handle_chat(
         .unwrap_or(false);
 
     // E10b: a token's group scope applies to the CLIENT-FACING surface —
-    // the requested id (group or group-grade). Scoped tokens must address
-    // a group; out-of-scope requests never reach candidate selection, so
-    // out-of-scope upstreams are never contacted.
+    // the requested id (group or group-grade, task route included). Scoped
+    // tokens must address an allowed id; out-of-scope requests never reach
+    // candidate selection, so out-of-scope upstreams are never contacted.
     if let Some(groups) = tok_scopes.as_ref().and_then(|s| s.groups.as_ref()) {
         if !groups
             .iter()
@@ -942,6 +1004,21 @@ async fn handle_chat(
                     caller.name, groups
                 ),
             );
+        }
+    }
+    // Task routes additionally respect use-case/policy scopes; legacy
+    // pools/grades scopes keep intersecting the candidate set below —
+    // the alias never broadens restricted access.
+    if let Some((route, _)) = &task_entry {
+        if let Some(scopes) = tok_scopes.as_ref() {
+            if let Err(reason) = scopes.task_route_permitted(route) {
+                return wire_error(
+                    wire,
+                    403,
+                    "arouter_scope",
+                    format!("token {}: {reason} for {raw_model:?}", caller.name),
+                );
+            }
         }
     }
 
@@ -977,6 +1054,9 @@ async fn handle_chat(
         group: group_sel,
         req: &req,
         direct_model,
+        task_order: task_entry
+            .as_ref()
+            .map(|(_, entry)| entry.model_ids.as_slice()),
         scopes: tok_scopes.as_ref(),
         required,
         est: &est,
@@ -1191,6 +1271,32 @@ async fn list_models(st: AppState, profile: &str, pool: &str, headers: &HeaderMa
                 })
         })
         .collect();
+    // Task routes (plan §Runtime integration): advertise activated routes
+    // for their own pool, only when at least one candidate model is visible
+    // to the profile. Scope narrowing is not applied here (consistent with
+    // group entries); an out-of-scope request still fails closed.
+    for ((use_case, policy), entry) in rt.task_routes.routes() {
+        if entry.pool.as_str() == pool
+            && entry
+                .model_ids
+                .iter()
+                .filter_map(|id| reg.models.iter().find(|m| &m.id == id))
+                .any(|m| reg.visible(m, profile))
+        {
+            let id = crate::ranking::schema::TaskRoute {
+                use_case: *use_case,
+                policy: *policy,
+            }
+            .to_string();
+            if !data.iter().any(|entry| entry["id"] == id) {
+                data.push(serde_json::json!({
+                    "id": id,
+                    "object": "model",
+                    "owned_by": "arouter",
+                }));
+            }
+        }
+    }
     for model in &reg.models {
         if model.pools.iter().any(|p| p.as_str() == pool) && reg.visible(model, profile) {
             let id = reg.model_alias(model).unwrap_or_else(|| model.id.clone());
