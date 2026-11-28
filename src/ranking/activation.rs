@@ -71,6 +71,9 @@ impl RouteTable {
         {
             return Err("snapshot schema or scoring version mismatch".into());
         }
+        if snapshot.created_at_unix != snapshot.rules.now {
+            return Err("snapshot creation time does not match its evaluation time".into());
+        }
         let key = (snapshot.rules.use_case, snapshot.rules.policy);
         validate_rules(&snapshot.rules)?;
         let mut resolved = Vec::new();
@@ -418,6 +421,36 @@ output_per_mtok = 2.0
                 );
             }
         }
+    }
+
+    #[test]
+    fn activation_rejects_inconsistent_snapshot_timestamps() {
+        let cfg = config();
+        let best = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        let cheap = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Cheap);
+        for timestamp in [
+            0,
+            best.created_at_unix - 1,
+            best.created_at_unix + 1,
+            u64::MAX,
+        ] {
+            let mut invalid = best.clone();
+            invalid.created_at_unix = timestamp;
+            // Exercise the persisted representation as well as both builders.
+            let invalid: Snapshot =
+                serde_json::from_slice(&serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert!(RouteTable::build(&cfg, std::slice::from_ref(&invalid)).is_err());
+            let (table, errors) = RouteTable::build_filtering(&cfg, &[invalid, cheap.clone()]);
+            assert!(table
+                .resolve(&TaskRoute::parse("arouter-coding-best").unwrap())
+                .is_none());
+            assert!(table
+                .resolve(&TaskRoute::parse("arouter-coding-cheap").unwrap())
+                .is_some());
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("creation time does not match"));
+        }
+        assert!(RouteTable::build(&cfg, &[best]).is_ok());
     }
 
     #[test]
