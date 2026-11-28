@@ -267,21 +267,30 @@ async fn main() -> anyhow::Result<()> {
                     for id in &snapshot_ids {
                         // ids are hex digests produced by `snapshot.id()`;
                         // reject anything that could traverse paths
-                        if id.is_empty()
-                            || id.len() > 128
-                            || id.contains('/')
-                            || id.contains('\\')
-                            || id.contains("..")
-                            || id.starts_with('.')
+                        if id.len() != 64
+                            || !id
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                         {
-                            anyhow::bail!("invalid snapshot id {id:?}");
+                            anyhow::bail!(
+                                "invalid snapshot id: expected 64 lowercase hex characters"
+                            );
                         }
                         let path = history_dir.join(format!("{id}.json"));
-                        let bytes = std::fs::read(&path)
-                            .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+                        use std::io::Read;
+                        const LIMIT: u64 = 16 * 1024 * 1024;
+                        let mut bytes = Vec::new();
+                        std::fs::File::open(&path)
+                            .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+                            .map_err(|_| anyhow::anyhow!("history snapshot unreadable"))?;
+                        anyhow::ensure!(
+                            bytes.len() as u64 <= LIMIT,
+                            "history snapshot exceeds 16 MiB"
+                        );
                         let snapshot: arouter::ranking::snapshot::Snapshot =
-                            serde_json::from_slice(&bytes)
-                                .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
+                            serde_json::from_slice(&bytes).map_err(|_| {
+                                anyhow::anyhow!("invalid history snapshot JSON/schema")
+                            })?;
                         // rollback must land on the exact recorded snapshot
                         let actual = snapshot.id().map_err(anyhow::Error::msg)?;
                         if actual != *id {

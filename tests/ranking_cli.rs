@@ -568,8 +568,9 @@ fn rank_rollback_restores_history_and_revalidates_against_current_config() {
     );
 
     // unknown id → hard failure, state untouched
-    let missing = run(&["rank", "rollback", "--config", cfg, "deadbeef"]);
+    let missing = run(&["rank", "rollback", "--config", cfg, &"0".repeat(64)]);
     assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("history snapshot unreadable"));
     assert_eq!(
         std::fs::read_to_string(state.join("rankings.auto.json")).unwrap(),
         serde_json::to_string(&restored).unwrap()
@@ -588,6 +589,30 @@ fn rank_rollback_restores_history_and_revalidates_against_current_config() {
     let tampered = run(&["rank", "rollback", "--config", cfg, &coding_id]);
     assert!(!tampered.status.success());
     assert!(String::from_utf8_lossy(&tampered.stderr).contains("snapshot id mismatch"));
+    assert_eq!(
+        std::fs::read(state.join("rankings.auto.json")).unwrap(),
+        active_before
+    );
+
+    // Malformed history cannot echo sensitive values through serde errors.
+    let mut malformed = history_entry.clone();
+    malformed["rules"]["policy"] = json!("secret-from-history");
+    let history_path = history.join(format!("{coding_id}.json"));
+    std::fs::write(&history_path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+    let bad = run(&["rank", "rollback", "--config", cfg, &coding_id]);
+    let error = String::from_utf8_lossy(&bad.stderr);
+    assert!(!bad.status.success());
+    assert!(error.contains("invalid history snapshot JSON/schema"));
+    assert!(!error.contains("secret-from-history"));
+    let file = std::fs::File::create(&history_path).unwrap();
+    file.set_len(16 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    let oversized = run(&["rank", "rollback", "--config", cfg, &coding_id]);
+    assert!(!oversized.status.success());
+    assert!(String::from_utf8_lossy(&oversized.stderr).contains("history snapshot exceeds 16 MiB"));
+    let invalid_id = run(&["rank", "rollback", "--config", cfg, "secret-invalid-id"]);
+    assert!(!invalid_id.status.success());
+    assert!(!String::from_utf8_lossy(&invalid_id.stderr).contains("secret-invalid-id"));
     assert_eq!(
         std::fs::read(state.join("rankings.auto.json")).unwrap(),
         active_before
