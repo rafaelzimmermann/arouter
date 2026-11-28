@@ -75,6 +75,16 @@ impl RouteTable {
         validate_rules(&snapshot.rules)?;
         let mut resolved = Vec::new();
         for candidate in &snapshot.selection.candidates {
+            if !candidate.conservative_quality.is_finite()
+                || !(snapshot.rules.quality_floor..=100.0).contains(&candidate.conservative_quality)
+            {
+                return Err("snapshot candidate quality is invalid or below the floor".into());
+            }
+            if !candidate.task_usd.is_finite()
+                || !(0.0..=snapshot.rules.max_task_usd).contains(&candidate.task_usd)
+            {
+                return Err("snapshot candidate cost is invalid or exceeds the budget".into());
+            }
             if snapshot.rules.policy == SelectionPolicy::Fast
                 && !candidate
                     .latency_ms
@@ -407,6 +417,43 @@ output_per_mtok = 2.0
                     vec!["ranking: duplicate route coding-best rejected"]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn activation_enforces_candidate_quality_and_cost_bounds() {
+        let cfg = config();
+        let best = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Best);
+        let cheap = snapshot(&cfg, UseCase::Coding, SelectionPolicy::Cheap);
+        for (quality, cost) in [
+            (49.0, 0.01),
+            (101.0, 0.01),
+            (f64::NAN, 0.01),
+            (f64::INFINITY, 0.01),
+            (90.0, -0.01),
+            (90.0, 1.01),
+            (90.0, f64::NAN),
+            (90.0, f64::INFINITY),
+        ] {
+            let mut invalid = best.clone();
+            invalid.selection.candidates[0].conservative_quality = quality;
+            invalid.selection.candidates[0].task_usd = cost;
+            assert!(RouteTable::build(&cfg, &[invalid.clone()]).is_err());
+            let (table, errors) = RouteTable::build_filtering(&cfg, &[invalid, cheap.clone()]);
+            assert!(table
+                .resolve(&TaskRoute::parse("arouter-coding-best").unwrap())
+                .is_none());
+            assert!(table
+                .resolve(&TaskRoute::parse("arouter-coding-cheap").unwrap())
+                .is_some());
+            assert_eq!(errors.len(), 1);
+        }
+        // Boundaries are inclusive; zero cost remains valid when recorded.
+        for (quality, cost) in [(50.0, 0.0), (100.0, 1.0)] {
+            let mut valid = best.clone();
+            valid.selection.candidates[0].conservative_quality = quality;
+            valid.selection.candidates[0].task_usd = cost;
+            assert!(RouteTable::build(&cfg, &[valid]).is_ok());
         }
     }
 
