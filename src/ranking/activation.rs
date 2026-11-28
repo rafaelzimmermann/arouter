@@ -25,7 +25,14 @@ struct RankingsFile {
 /// sanitized — error messages never echo file contents.
 pub fn load_rankings_file(path: &Path) -> Result<Vec<Snapshot>, String> {
     const LIMIT: u64 = 16 * 1024 * 1024;
-    let bytes = std::fs::read(path).map_err(|_| "rankings file unreadable".to_string())?;
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|_| "rankings file unreadable".to_string())?;
+    // Read one byte beyond the limit to detect oversized input without
+    // allocating memory proportional to an untrusted file's full size.
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "rankings file unreadable".to_string())?;
     if bytes.len() as u64 > LIMIT {
         return Err("rankings file exceeds 16 MiB".into());
     }
@@ -201,6 +208,36 @@ mod tests {
     use crate::ranking::schema::*;
     use crate::ranking::select::{select, Candidate, SelectionRules};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn rankings_loader_bounds_input_and_sanitizes_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("arouter-ranking-loader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rankings.auto.json");
+        // A sparse file exercises the limit without constructing a large
+        // test fixture in memory. Size rejection precedes JSON parsing.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(16 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert_eq!(
+            load_rankings_file(&path).unwrap_err(),
+            "rankings file exceeds 16 MiB"
+        );
+        std::fs::write(&path, b"secret-invalid-input").unwrap();
+        assert_eq!(
+            load_rankings_file(&path).unwrap_err(),
+            "rankings file is invalid JSON/schema"
+        );
+        std::fs::write(&path, br#"{"schema_version":1,"routes":[]}"#).unwrap();
+        assert!(load_rankings_file(&path).unwrap().is_empty());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            load_rankings_file(&path).unwrap_err(),
+            "rankings file unreadable"
+        );
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     fn config() -> Config {
         toml::from_str(
