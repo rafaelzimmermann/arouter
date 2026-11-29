@@ -122,7 +122,7 @@ preference = "cheapest"          # cheapest | fastest | manual
 # Spend guards (routing.md §6; 0 = off). Daily/monthly are calendar-day
 # UTC / rolling 30d; pace is a rolling hour. Stacks with per-profile and
 # per-caller caps — the tightest wins.
-# budget = { daily_usd = 5.0, monthly_usd = 50.0, pace_hourly_usd = 1.0, per_request_usd = 0.50 }
+# budget = { daily_usd = 5.0, weekly_usd = 20.0, monthly_usd = 50.0, pace_hourly_usd = 1.0, per_request_usd = 0.50 }
 
 [profiles.vip]
 description = "premium models for hard tasks"

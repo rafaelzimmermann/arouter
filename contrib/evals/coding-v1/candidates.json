@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "evaluation_setup": "coding-v1-temp0-max24576-py3",
+  "workload": {
+    "profile_version": "coding-task-v1",
+    "uncached_input_tokens": 8000,
+    "cached_input_tokens": 0,
+    "output_tokens": 1500,
+    "other_units": []
+  },
+  "selection_defaults": {
+    "max_evidence_age_secs": 1209600,
+    "max_price_age_secs": 1209600,
+    "min_samples": 20,
+    "quality_floor": 50.0,
+    "quality_gap": 8.0,
+    "max_task_usd": 0.25
+  },
+  "candidates": [
+    {
+      "model_id": "deepseek/deepseek-v4-pro",
+      "canonical_id": "deepseek/deepseek-v4-pro",
+      "provider": "deepseek",
+      "account": "deepseek-main",
+      "upstream_id": "deepseek-v4-pro",
+      "wire": "openai",
+      "context_tokens": 1048576,
+      "input_per_mtok": 1.32,
+      "output_per_mtok": 3.96,
+      "legacy_capabilities": [],
+      "pools": ["ondemand"],
+      "profiles": []
+    },
+    {
+      "model_id": "deepseek/deepseek-flash",
+      "canonical_id": "deepseek/deepseek-flash",
+      "provider": "deepseek",
+      "account": "deepseek-main",
+      "upstream_id": "deepseek-flash",
+      "wire": "openai",
+      "context_tokens": 1048576,
+      "input_per_mtok": 0.30,
+      "output_per_mtok": 1.20,
+      "legacy_capabilities": ["vision", "reasoning"],
+      "pools": ["ondemand"],
+      "profiles": []
+    }
+  ]
+}

@@ -2,18 +2,18 @@
 //! (pool / profile / caller, effective = the tightest), preflight cost
 //! estimates per candidate, and spend headers.
 //!
-//! Windows: `daily` = UTC calendar day, `monthly` = rolling 30d,
-//! `pace` = rolling 1h. JSONL keeps the audit trail; the in-memory
-//! ring (usage.rs) provides the aggregates.
+//! Windows: `daily` = UTC calendar day, `weekly` = rolling 7d,
+//! `monthly` = rolling 30d, `pace` = rolling 1h. JSONL keeps the audit
+//! trail; the in-memory ring (usage.rs) provides the aggregates.
 
 use crate::config::{BudgetConfig, CallerIdentity, Config};
 use crate::usage::{unix_now, UsageLog};
 
 #[derive(Debug, Clone)]
 pub struct Denial {
-    /// which stacked layer denied: pool | profile | caller
+    /// which stacked layer denied: pool | profile | caller | token
     pub layer: &'static str,
-    /// daily | monthly | pace | per_request
+    /// daily | weekly | monthly | pace | per_request
     pub window: &'static str,
     pub cap: f64,
     pub spent: f64,
@@ -34,6 +34,10 @@ impl Denial {
 
 fn day_start(now: u64) -> u64 {
     now - (now % 86_400)
+}
+
+fn week_start(now: u64) -> u64 {
+    now.saturating_sub(7 * 86_400) // rolling 7d
 }
 
 fn month_start(now: u64) -> u64 {
@@ -81,11 +85,9 @@ where
 {
     let pool_b = cfg.pool.get("ondemand").and_then(|p| p.budget.as_ref());
     let prof_b = cfg.profiles.get(profile).and_then(|p| p.budget.as_ref());
-    let caller_b = cfg
-        .callers
-        .iter()
-        .find(|c| c.name == caller.name)
-        .and_then(|c| c.budget_usd_day);
+    let caller_cfg = cfg.callers.iter().find(|c| c.name == caller.name);
+    let caller_day = caller_cfg.and_then(|c| c.budget_usd_day);
+    let caller_week = caller_cfg.and_then(|c| c.budget_usd_week);
 
     let now = unix_now();
 
@@ -124,13 +126,25 @@ where
         check_layer(&spend, b, Some(profile), None, now, est_usd, "profile")?;
     }
     // caller layer (spend by this caller, any profile)
-    if let Some(day) = caller_b.filter(|d| *d > 0.0) {
+    if let Some(day) = caller_day.filter(|d| *d > 0.0) {
         let spent = spend(None, Some(&caller.name), day_start(now));
         if spent + est_usd > day {
             return Err(Denial {
                 layer: "caller",
                 window: "daily",
                 cap: day,
+                spent,
+                est: est_usd,
+            });
+        }
+    }
+    if let Some(week) = caller_week.filter(|w| *w > 0.0) {
+        let spent = spend(None, Some(&caller.name), week_start(now));
+        if spent + est_usd > week {
+            return Err(Denial {
+                layer: "caller",
+                window: "weekly",
+                cap: week,
                 spent,
                 est: est_usd,
             });
@@ -267,6 +281,18 @@ where
             });
         }
     }
+    if b.weekly_usd > 0.0 {
+        let spent = spend(profile, None, week_start(now));
+        if spent + est > b.weekly_usd {
+            return Err(Denial {
+                layer,
+                window: "weekly",
+                cap: b.weekly_usd,
+                spent,
+                est,
+            });
+        }
+    }
     if b.monthly_usd > 0.0 {
         let spent = spend(profile, None, month_start(now));
         if spent + est > b.monthly_usd {
@@ -377,6 +403,7 @@ mod tests {
                 project: None,
                 key: None,
                 budget_usd_day: Some(d),
+                budget_usd_week: None,
             });
         }
         c
@@ -596,6 +623,52 @@ mod tests {
     }
 
     #[test]
+    fn weekly_budget_pool_profile_caller_and_atomic_holds() {
+        let usage = std::sync::Arc::new(UsageLog::in_memory());
+        let now = unix_now();
+        // 8 days ago: outside rolling 7d window
+        usage.record(rec(10.0, now - 8 * 86_400, "bob", "default"));
+        // 3 days ago: inside rolling 7d window
+        usage.record(rec(1.50, now - 3 * 86_400, "bob", "default"));
+        let cfg = cfg_with(
+            BudgetConfig {
+                daily_usd: 5.0,
+                weekly_usd: 2.0,
+                ..Default::default()
+            },
+            None,
+        );
+        // 1.50 + 0.40 <= 2.00 passes; atomic hold reserves 0.40 -> 1.90
+        let hold = admit(&usage, &cfg, "default", &alice(), 0.40).unwrap();
+        // concurrent 0.20 exceeds rolling 7d cap (1.90 + 0.20 > 2.00)
+        let denied = admit(&usage, &cfg, "default", &alice(), 0.20).unwrap_err();
+        assert_eq!(denied.layer, "pool");
+        assert_eq!(denied.window, "weekly");
+        assert_eq!(denied.cap, 2.0);
+        drop(hold);
+        assert!(preflight(&usage, &cfg, "default", &alice(), 0.45).is_ok());
+
+        // caller weekly cap stacks tighter than pool
+        let mut cfg_caller = cfg_with(
+            BudgetConfig {
+                weekly_usd: 10.0,
+                ..Default::default()
+            },
+            None,
+        );
+        cfg_caller.callers.push(CallerConfig {
+            name: "alice".into(),
+            budget_usd_week: Some(1.0),
+            ..Default::default()
+        });
+        usage.record(rec(0.80, now - 2 * 86_400, "alice", "default"));
+        let d = preflight(&usage, &cfg_caller, "default", &alice(), 0.30).unwrap_err();
+        assert_eq!(d.layer, "caller");
+        assert_eq!(d.window, "weekly");
+        assert_eq!(d.cap, 1.0);
+    }
+
+    #[test]
     fn failed_attempts_without_usage_do_not_spend() {
         let usage = UsageLog::in_memory();
         let now = unix_now();
@@ -633,5 +706,40 @@ mod tests {
         );
         let d = preflight(&usage, &cfg, "default", &alice(), 0.05).unwrap_err();
         assert_eq!(d.window, "daily");
+    }
+
+    #[test]
+    fn daily_and_weekly_spend_persists_across_usage_log_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "arouter-budget-reopen-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = unix_now();
+        {
+            let usage = UsageLog::open(dir.to_str().unwrap()).unwrap();
+            usage.record(rec(1.20, now - 2 * 86_400, "alice", "default"));
+            usage.record(rec(0.60, now - 60, "alice", "default"));
+        }
+        // Simulated daemon restart: reopen from disk and verify both daily
+        // and rolling 7-day weekly spend are restored from usage.jsonl.
+        let reopened = UsageLog::open(dir.to_str().unwrap()).unwrap();
+        let cfg = cfg_with(
+            BudgetConfig {
+                daily_usd: 1.0,
+                weekly_usd: 2.0,
+                ..Default::default()
+            },
+            None,
+        );
+        // Daily: 0.60 spent today + 0.50 > 1.00
+        let d_day = preflight(&reopened, &cfg, "default", &alice(), 0.50).unwrap_err();
+        assert_eq!(d_day.window, "daily");
+        // Weekly: 1.80 spent in last 7d + 0.30 > 2.00 (even though daily allows 0.30)
+        let d_week = preflight(&reopened, &cfg, "default", &alice(), 0.30).unwrap_err();
+        assert_eq!(d_week.window, "weekly");
+        assert!(preflight(&reopened, &cfg, "default", &alice(), 0.15).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

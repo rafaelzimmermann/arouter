@@ -93,9 +93,9 @@ pool adds warm-cache stickiness per caller/grade.
 The `ondemand` pool is chargeable and guarded by stacked caps:
 
 1. per-request estimate;
-2. caller daily cap (config or token);
+2. caller daily/weekly cap (config or token);
 3. profile pool caps;
-4. pool daily/monthly/pace caps.
+4. pool daily/weekly/monthly/pace caps.
 
 Admission is atomic: check-and-reserve under one lock, so concurrent
 requests cannot both pass a cap. A successful attempt settles the hold;

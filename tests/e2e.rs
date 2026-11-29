@@ -290,6 +290,7 @@ async fn streaming_passthrough_records_usage_and_caller() {
         name: "alice".into(),
         project: Some("arouter".into()),
         key: Some("key:k-alice".into()),
+        ..CallerConfig::default()
     }];
     cfg.models = vec![model("zai/glm-5.3", "A+", &["quota"], &up, 1.0, (1.0, 3.0))];
     let t = test_app(cfg);
@@ -1965,6 +1966,7 @@ async fn caller_identity_open_and_required_modes() {
         name: "alice".into(),
         project: Some("arouter".into()),
         key: Some("key:k-alice".into()),
+        ..CallerConfig::default()
     }];
     cfg.models = vec![model("zai/glm-5.2", "A", &["quota"], &up, 1.0, (0.0, 0.0))];
     let t = test_app(cfg);
@@ -1999,6 +2001,7 @@ async fn caller_identity_open_and_required_modes() {
         name: "alice".into(),
         project: None,
         key: Some("key:k-alice".into()),
+        ..CallerConfig::default()
     }];
     cfg.models = vec![model("zai/glm-5.2", "A", &["quota"], &up, 1.0, (0.0, 0.0))];
     let t = test_app(cfg);
@@ -2031,6 +2034,7 @@ async fn prometheus_metrics_endpoint() {
         name: "alice".into(),
         project: Some("arouter".into()),
         key: Some("key:k-alice".into()),
+        ..CallerConfig::default()
     }];
     cfg.models = vec![model("zai/glm-5.2", "A", &["quota"], &up, 1.0, (1.0, 3.0))];
     let t = test_app(cfg);
@@ -2096,6 +2100,7 @@ async fn status_endpoint_has_caller_breakdown() {
         name: "alice".into(),
         project: Some("arouter".into()),
         key: Some("key:k-alice".into()),
+        ..CallerConfig::default()
     }];
     cfg.models = vec![model("zai/glm-5.2", "A", &["quota"], &up, 1.0, (0.0, 0.0))];
     let t = test_app(cfg);
@@ -2701,6 +2706,7 @@ async fn per_caller_budget_denies_even_when_pool_allows() {
         name: "alice".into(),
         project: None,
         key: Some("key:alice-key".into()),
+        ..CallerConfig::default()
     }];
     // alice carries her own tighter cap — but it's the *second* caller entry
     cfg.callers.push(CallerConfig {
@@ -2708,6 +2714,7 @@ async fn per_caller_budget_denies_even_when_pool_allows() {
         project: None,
         key: Some("key:frugal-key".into()),
         budget_usd_day: Some(0.01),
+        ..CallerConfig::default()
     });
     let t = test_app(cfg);
 
@@ -3796,6 +3803,7 @@ async fn observation_endpoints_follow_auth_require() {
         name: "alice".into(),
         project: None,
         key: Some("key:k-alice".into()),
+        ..CallerConfig::default()
     }];
     cfg.models = vec![model("zai/glm-5.2", "A", &["quota"], &up, 1.0, (0.0, 0.0))];
     let t = test_app(cfg);
@@ -4844,6 +4852,7 @@ async fn task_route_migration_safety() {
         name: "frugal".into(),
         project: None,
         key: Some("key:k-frugal".into()),
+        ..CallerConfig::default()
     }];
     write_coding_best_rankings(&frugal, &dir);
     let t = test_app(frugal);
@@ -4995,4 +5004,35 @@ async fn task_route_fast_serves_only_with_latency_evidence() {
     assert_eq!(hits_beta.load(Ordering::SeqCst), 2);
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn weekly_budget_denies_with_402_json() {
+    let up = good_json().await;
+    let mut cfg = Config::default();
+    cfg.models = vec![model("or/x", "A", &["ondemand"], &up, 1.0, (9.0, 27.0))];
+    set_ondemand_budget(
+        &mut cfg,
+        BudgetConfig {
+            daily_usd: 5.0,
+            weekly_usd: 0.05,
+            ..Default::default()
+        },
+    );
+    let t = test_app(cfg);
+
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "A",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["error"]["type"], "budget_exceeded");
+    assert_eq!(v["error"]["budget"]["layer"], "pool");
+    assert_eq!(v["error"]["budget"]["window"], "weekly");
+    assert_eq!(v["error"]["budget"]["cap_usd"], 0.05);
 }

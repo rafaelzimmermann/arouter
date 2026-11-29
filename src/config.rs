@@ -590,9 +590,29 @@ pub struct PoolConfig {
 #[serde(default)]
 pub struct BudgetConfig {
     pub daily_usd: f64,
+    pub weekly_usd: f64,
     pub monthly_usd: f64,
     pub pace_hourly_usd: f64,
     pub per_request_usd: f64,
+}
+
+impl BudgetConfig {
+    pub fn validate(&self, scope: &str) -> Result<(), String> {
+        for (field, value) in [
+            ("daily_usd", self.daily_usd),
+            ("weekly_usd", self.weekly_usd),
+            ("monthly_usd", self.monthly_usd),
+            ("pace_hourly_usd", self.pace_hourly_usd),
+            ("per_request_usd", self.per_request_usd),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "{scope}.budget.{field} must be finite and >= 0 (got {value})"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -724,6 +744,9 @@ pub struct CallerConfig {
     /// Per-caller daily cap in USD for the on-demand pool (E4): stacks
     /// below pool/profile caps — the tightest wins.
     pub budget_usd_day: Option<f64>,
+    /// Per-caller rolling 7-day cap in USD for the on-demand pool: stacks
+    /// below pool/profile caps — the tightest wins.
+    pub budget_usd_week: Option<f64>,
 }
 
 pub const CALLER_ANONYMOUS: &str = "anonymous";
@@ -929,6 +952,9 @@ impl Config {
                     ));
                 }
             }
+            if let Some(b) = &_p.budget {
+                b.validate(&format!("profiles.{name}"))?;
+            }
         }
         let mut seen_callers = std::collections::HashSet::new();
         // E10b: `auth.require = true` no longer demands a [[callers]]
@@ -943,6 +969,19 @@ impl Config {
             }
             if !seen_callers.insert(c.name.clone()) {
                 return Err(format!("duplicate caller {:?}", c.name));
+            }
+            for (field, value) in [
+                ("budget_usd_day", c.budget_usd_day),
+                ("budget_usd_week", c.budget_usd_week),
+            ] {
+                if let Some(v) = value {
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(format!(
+                            "caller {}: {field} must be finite and >= 0 (got {v})",
+                            c.name
+                        ));
+                    }
+                }
             }
         }
         for (name, allow) in &self.routing.fallback.allow {
@@ -971,6 +1010,9 @@ impl Config {
                     "pool.{name}.preference: unknown {:?}",
                     pc.preference
                 ));
+            }
+            if let Some(b) = &pc.budget {
+                b.validate(&format!("pool.{name}"))?;
             }
         }
         // F13 routing groups — ids, membership, ladders, fallbacks
@@ -1482,12 +1524,14 @@ base_url = "https://x"
                 name: "alice".into(),
                 project: Some("arouter".into()),
                 key: Some("key:k-alice".into()),
+                ..CallerConfig::default()
             },
             CallerConfig {
                 budget_usd_day: None,
                 name: "ci".into(),
                 project: None,
                 key: Some("key:k-ci".into()),
+                ..CallerConfig::default()
             },
         ];
         cfg
@@ -1514,12 +1558,14 @@ base_url = "https://x"
                 name: "a".into(),
                 key: None,
                 project: None,
+                ..CallerConfig::default()
             },
             CallerConfig {
                 budget_usd_day: None,
                 name: "a".into(),
                 key: None,
                 project: None,
+                ..CallerConfig::default()
             },
         ];
         assert!(cfg.validate().unwrap_err().contains("duplicate"));
@@ -1529,8 +1575,40 @@ base_url = "https://x"
             name: "anonymous".into(),
             key: None,
             project: None,
+            ..CallerConfig::default()
         }];
         assert!(cfg.validate().unwrap_err().contains("reserved"));
+    }
+
+    #[test]
+    fn budget_caps_reject_negative_or_non_finite_values() {
+        let mut cfg = Config::default();
+        cfg.pool.insert(
+            "ondemand".into(),
+            PoolConfig {
+                preference: "cheapest".into(),
+                budget: Some(BudgetConfig {
+                    daily_usd: 5.0,
+                    weekly_usd: 20.0,
+                    ..Default::default()
+                }),
+            },
+        );
+        cfg.validate().unwrap();
+
+        cfg.pool.get_mut("ondemand").unwrap().budget = Some(BudgetConfig {
+            weekly_usd: -1.0,
+            ..Default::default()
+        });
+        assert!(cfg.validate().unwrap_err().contains("weekly_usd"));
+
+        let mut cfg = Config::default();
+        cfg.callers = vec![CallerConfig {
+            name: "alice".into(),
+            budget_usd_week: Some(f64::NAN),
+            ..CallerConfig::default()
+        }];
+        assert!(cfg.validate().unwrap_err().contains("budget_usd_week"));
     }
 
     #[test]
@@ -1586,6 +1664,7 @@ base_url = "https://x"
             name: "ghost".into(),
             project: None,
             key: Some("env:AROUTER_KEY_MISSING_FOR_SURE".into()),
+            ..CallerConfig::default()
         }];
         cfg.validate().unwrap();
         let map = CallerMap::from_config(&cfg, &KeyStore::default());
