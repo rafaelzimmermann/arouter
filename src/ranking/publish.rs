@@ -63,21 +63,26 @@ pub fn publish(state_dir: &Path, snapshots: Vec<Snapshot>) -> Result<Published, 
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
+    // Never follow or truncate a pre-existing temporary path. After a
+    // crash, an operator must inspect/remove the stale temp file before
+    // retrying; the previously published rankings remain untouched.
     {
         #[cfg(unix)]
         let mut file = {
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(&tmp)
                 .map_err(|e| format!("write {}: {e}", path.display()))?
         };
         #[cfg(not(unix))]
-        let mut file =
-            std::fs::File::create(&tmp).map_err(|e| format!("write {}: {e}", path.display()))?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
         use std::io::Write;
         file.write_all(bytes)
             .and_then(|_| file.sync_all())
@@ -107,6 +112,38 @@ fn prune_history(history_dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_rejects_existing_temp_paths_and_creates_private_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("arouter-pub-temp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rankings.auto.json");
+        let tmp = path.with_extension("json.tmp");
+        let victim = dir.join("unrelated.json");
+        std::fs::write(&path, b"old rankings").unwrap();
+        std::fs::write(&victim, b"unrelated contents").unwrap();
+        symlink(&victim, &tmp).unwrap();
+        assert!(atomic_write(&path, b"new rankings").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"unrelated contents");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old rankings");
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::write(&tmp, b"stale temporary contents").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(atomic_write(&path, b"new rankings").is_err());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"stale temporary contents");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old rankings");
+        std::fs::remove_file(&tmp).unwrap();
+        atomic_write(&path, b"new rankings").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new rankings");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!tmp.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn duplicate_and_empty_inputs_abort_before_writes() {
