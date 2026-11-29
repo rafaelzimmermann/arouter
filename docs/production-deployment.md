@@ -59,6 +59,26 @@ Mount the production config at `/etc/arouter/arouter.toml`. Configure
 1000. Preserve the production config, state, secrets, port mapping, and restart
 policy while updating the image.
 
+## Weekly model ranking publication
+
+The optional systemd timer publishes prebuilt ranking bundles; it does not
+discover providers or run evaluations. Follow
+[the ranking timer guide](../contrib/systemd/README.md) to install and configure
+the service and timer. Before enabling it, configure the input bundle paths in
+`contrib/systemd/arouter-rank-refresh.service` for routes with current,
+validated evidence. The example currently names `coding-best` and
+`hard-tasks-best`; each bundle must match the installed ranking schema and
+current model/account mappings.
+
+The service runs `docker compose exec` against the existing production
+container, so its Compose path and service name must match this host's actual
+deployment. The container's configured `server.state_dir` must be the persistent
+state mount (`/var/lib/arouter` in the confirmed layout); `rank apply` writes
+the active rankings file and bounded history there. Review the candidate
+bundles with `arouter rank explain` and `arouter rank shadow` before scheduling
+publication. Publication does not signal or restart the daemon; ranking changes
+take effect when arouter next rebuilds its runtime after a reload.
+
 ## Values confirmed on the production Docker host
 
 - Docker context: `default` (`unix:///var/run/docker.sock`) — it is the only

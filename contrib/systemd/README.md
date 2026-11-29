@@ -34,7 +34,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now arouter-rank-refresh.timer
 ```
 
-The units assume the production layout from `PRODUCTION_DEPLOYMENT.md`
+The units assume the production layout from `docs/production-deployment.md`
 (arouter runs in Docker; the timer `exec`s into the compose service).
 For a native install, replace the `ExecStart` with a direct
 `/usr/local/bin/arouter rank apply ...` and drop the
