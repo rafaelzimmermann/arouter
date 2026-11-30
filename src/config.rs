@@ -586,7 +586,7 @@ pub struct PoolConfig {
     pub budget: Option<BudgetConfig>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct BudgetConfig {
     pub daily_usd: f64,

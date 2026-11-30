@@ -1652,6 +1652,155 @@ async fn quota_override_sets_windows_and_lists() {
 }
 
 #[tokio::test]
+async fn web_budget_api_reads_updates_enforces_and_resets() {
+    let (up, hits) = counting_good().await;
+    let mut cfg = Config::default();
+    cfg.models = vec![model(
+        "deepseek/deepseek-flash",
+        "B",
+        &["ondemand"],
+        &up,
+        1.0,
+        (10.0, 10.0),
+    )];
+    cfg.pool.insert(
+        "ondemand".into(),
+        arouter::config::PoolConfig {
+            preference: "cheapest".into(),
+            budget: Some(arouter::config::BudgetConfig {
+                daily_usd: 5.0,
+                weekly_usd: 20.0,
+                ..Default::default()
+            }),
+        },
+    );
+    let t = test_app(cfg);
+
+    // 1. Unauthenticated read & same-origin write rejected with 401
+    assert_eq!(
+        web_get(&t.app, "/api/budget", HeaderMap::new())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut same_origin_unauth = HeaderMap::new();
+    same_origin_unauth.insert("host", HeaderValue::from_static("arouter.test"));
+    same_origin_unauth.insert("origin", HeaderValue::from_static("http://arouter.test"));
+    assert_eq!(
+        post_json(
+            &t.app,
+            "/api/budget",
+            &same_origin_unauth,
+            serde_json::json!({"daily_usd": 1.0}),
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let h = admin_headers(&t);
+
+    // 2. Cross-origin POST rejected by CSRF check
+    let mut bad_origin = h.clone();
+    bad_origin.insert("origin", HeaderValue::from_static("http://evil.example"));
+    assert_eq!(
+        post_json(
+            &t.app,
+            "/api/budget",
+            &bad_origin,
+            serde_json::json!({"daily_usd": 1.0}),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Initial GET reflects config.toml base budget and zero spend
+    let resp = web_get(&t.app, "/api/budget", h.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let b: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(b["source"], "config");
+    assert_eq!(b["overridden"], false);
+    assert_eq!(b["effective"]["daily_usd"], 5.0);
+    assert_eq!(b["effective"]["weekly_usd"], 20.0);
+    assert_eq!(b["spend"]["today_usd"], 0.0);
+
+    // 4. Invalid values rejected
+    assert_eq!(
+        post_json(
+            &t.app,
+            "/api/budget",
+            &h,
+            serde_json::json!({"daily_usd": -2.0}),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json(&t.app, "/api/budget", &h, serde_json::json!({}))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 5. Updating via web API persists in web.toml and enforces immediately
+    let resp = post_json(
+        &t.app,
+        "/api/budget",
+        &h,
+        serde_json::json!({"daily_usd": 10.0, "weekly_usd": 0.0001}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_string(resp).await);
+    let b: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(b["source"], "overlay");
+    assert_eq!(b["overridden"], true);
+    assert_eq!(b["effective"]["daily_usd"], 10.0);
+    assert_eq!(b["effective"]["weekly_usd"], 0.0001);
+
+    // On-demand request now fails closed with 402 against the new weekly cap
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "B",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    let denial: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(denial["error"]["budget"]["window"], "weekly");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 6. Reset reverts to config.toml caps and allows the request
+    let resp = post_json(
+        &t.app,
+        "/api/budget",
+        &h,
+        serde_json::json!({"reset": true}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let b: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(b["source"], "config");
+    assert_eq!(b["overridden"], false);
+    assert_eq!(b["effective"]["daily_usd"], 5.0);
+    assert_eq!(b["effective"]["weekly_usd"], 20.0);
+
+    let resp = post_chat(
+        &t.app,
+        "/ondemand/v1/chat/completions",
+        "B",
+        false,
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn web_disabled_hides_the_whole_surface() {
     let mut cfg = Config::default();
     cfg.web.enabled = false;

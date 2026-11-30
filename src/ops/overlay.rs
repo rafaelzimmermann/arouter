@@ -42,6 +42,10 @@ pub struct Overlay {
     pub models: Vec<OverlayModel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quota: Vec<QuotaOverride>,
+    /// Web-owned override for `[pool.ondemand.budget]`. `None` inherits the
+    /// base `config.toml` budget; `Some(..)` replaces it (0 disables a cap).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ondemand_budget: Option<crate::config::BudgetConfig>,
 }
 
 /// One overlay entry per model id. `disabled`/`weight` are the
@@ -261,6 +265,16 @@ impl Overlay {
                 }
             }
         }
+        if let Some(budget) = self.ondemand_budget {
+            match budget.validate("overlay.ondemand") {
+                Ok(()) => {
+                    cfg.pool.entry("ondemand".into()).or_default().budget = Some(budget);
+                }
+                Err(e) => {
+                    diag.errors.push(format!("overlay: {e}"));
+                }
+            }
+        }
         diag.disabled.sort();
         diag
     }
@@ -404,7 +418,7 @@ mod tests {
     fn overlay_with(entry: OverlayModel) -> Overlay {
         Overlay {
             models: vec![entry],
-            quota: vec![],
+            ..Default::default()
         }
     }
 
@@ -586,6 +600,7 @@ mod tests {
                 },
             ],
             quota: vec![],
+            ..Default::default()
         };
         cfg.models = vec![m("zai/glm", "A", &["quota"])];
         let diag = o.apply(&mut cfg);
@@ -612,6 +627,7 @@ mod tests {
                 set_by: "admin-session".into(),
                 expires_at: 1791786400,
             }],
+            ..Default::default()
         };
         o.save(&dir).unwrap();
         let meta = fs::metadata(path_for(&dir)).unwrap();
@@ -707,5 +723,48 @@ mod tests {
         assert_eq!(clamp_ttl(None), 24 * 3600);
         assert_eq!(clamp_ttl(Some(60)), 60);
         assert_eq!(clamp_ttl(Some(999_999_999)), 7 * 24 * 3600);
+    }
+
+    #[test]
+    fn ondemand_budget_applies_persists_and_rejects_negative() {
+        let mut cfg = Config::default();
+        let o = Overlay {
+            ondemand_budget: Some(crate::config::BudgetConfig {
+                daily_usd: 5.0,
+                weekly_usd: 20.0,
+                monthly_usd: 60.0,
+                pace_hourly_usd: 2.0,
+                per_request_usd: 0.5,
+            }),
+            ..Default::default()
+        };
+        let diag = o.apply(&mut cfg);
+        assert!(diag.errors.is_empty(), "errors: {:?}", diag.errors);
+        let applied = cfg.pool["ondemand"].budget.unwrap();
+        assert_eq!(applied.daily_usd, 5.0);
+        assert_eq!(applied.weekly_usd, 20.0);
+
+        // Save + load round-trip preserves ondemand_budget
+        let dir =
+            std::env::temp_dir().join(format!("arouter-overlay-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        o.save(&dir).unwrap();
+        let (reloaded, errs) = Overlay::load(&dir);
+        assert!(errs.is_empty(), "load errors: {errs:?}");
+        assert_eq!(reloaded.ondemand_budget, o.ondemand_budget);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Negative cap is rejected without modifying config
+        let mut cfg2 = Config::default();
+        let bad = Overlay {
+            ondemand_budget: Some(crate::config::BudgetConfig {
+                weekly_usd: -1.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let diag2 = bad.apply(&mut cfg2);
+        assert_eq!(diag2.errors.len(), 1);
+        assert!(cfg2.pool.get("ondemand").and_then(|p| p.budget).is_none());
     }
 }

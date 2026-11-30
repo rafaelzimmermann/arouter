@@ -57,20 +57,29 @@ button:hover { border-color: var(--accent); color: var(--accent); }
 table { border-collapse: collapse; width: 100%; margin: 8px 0 12px; font-size: 13px; }
 th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); }
 th { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
-form#mktoken, form#addmodel, form#qovform { display: flex; flex-wrap: wrap; gap: 8px; }
+form#mktoken, form#addmodel, form#qovform, form#budgetform { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
 form.authform {
   display: flex; flex-direction: column; gap: 10px;
   max-width: 440px; margin-top: 18px;
 }
-form#mktoken input, form#addmodel input, form#qovform input,
+form#mktoken input, form#addmodel input, form#qovform input, form#budgetform input,
 form.authform input {
   background: var(--panel); color: var(--txt); border: 1px solid var(--line);
   border-radius: 6px; padding: 7px 10px; font: inherit; min-width: 140px;
 }
+form#budgetform .field {
+  display: flex; flex-direction: column; gap: 4px;
+}
+form#budgetform .field span {
+  color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
+}
+form#budgetform .field input { min-width: 120px; width: 132px; }
+form#budgetform .field-actions { display: flex; gap: 8px; }
 form.authform input { width: 100%; }
 form.authform button { align-self: flex-start; }
 form#mktoken input::placeholder, form#addmodel input::placeholder,
-form#qovform input::placeholder, form.authform input::placeholder {
+form#qovform input::placeholder, form#budgetform input::placeholder,
+form.authform input::placeholder {
   color: var(--dim);
 }
 tr.off td { color: var(--dim); text-decoration: line-through; }

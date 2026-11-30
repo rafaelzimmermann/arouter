@@ -61,6 +61,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/models/add", post(crate::web::api_models_add))
         .route("/api/models/remove", post(crate::web::api_models_remove))
         .route("/api/quota/override", post(crate::web::api_quota_override))
+        .route(
+            "/api/budget",
+            get(crate::web::api_budget).post(crate::web::api_budget_set),
+        )
         .with_state(state)
 }
 

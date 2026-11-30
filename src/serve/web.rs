@@ -1257,6 +1257,164 @@ pub async fn api_quota_override(
     Json(serde_json::json!({ "ok": true, "expires_at": expires_at })).into_response()
 }
 
+fn budget_payload(st: &AppState, overridden: bool) -> serde_json::Value {
+    let rt = st.runtime();
+    let effective = rt
+        .cfg
+        .pool
+        .get("ondemand")
+        .and_then(|p| p.budget)
+        .unwrap_or_default();
+    let base_opt = rt.base.pool.get("ondemand").and_then(|p| p.budget);
+    let base = base_opt.unwrap_or_default();
+    let source = if overridden {
+        "overlay"
+    } else if base_opt.is_some() {
+        "config"
+    } else {
+        "unset"
+    };
+    let spend = crate::budget::ondemand_spend_summary(&st.usage);
+    serde_json::json!({
+        "ok": true,
+        "effective": effective,
+        "base": base,
+        "overridden": overridden,
+        "source": source,
+        "spend": spend,
+    })
+}
+
+/// `GET /api/budget` — effective on-demand budget caps, base config caps,
+/// overlay override state, and live on-demand spend across all windows.
+pub async fn api_budget(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = admin_gate(&st, &headers, false) {
+        return *resp;
+    }
+    let (overlay, _) = crate::overlay::Overlay::load(&st.overlay_dir);
+    Json(budget_payload(&st, overlay.ondemand_budget.is_some())).into_response()
+}
+
+#[derive(Deserialize)]
+struct BudgetSetBody {
+    #[serde(default)]
+    reset: bool,
+    #[serde(default)]
+    daily_usd: Option<f64>,
+    #[serde(default)]
+    weekly_usd: Option<f64>,
+    #[serde(default)]
+    monthly_usd: Option<f64>,
+    #[serde(default)]
+    pace_hourly_usd: Option<f64>,
+    #[serde(default)]
+    per_request_usd: Option<f64>,
+}
+
+/// `POST /api/budget` — update `[pool.ondemand.budget]` via `web.toml`
+/// overlay (or reset back to `config.toml` when `reset: true`). Applies
+/// immediately to the running snapshot and persists across restarts.
+pub async fn api_budget_set(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = admin_gate(&st, &headers, true) {
+        return *resp;
+    }
+    let parsed: BudgetSetBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return bad_request(format!("invalid json: {e}")),
+    };
+    if !parsed.reset {
+        let any_field = parsed.daily_usd.is_some()
+            || parsed.weekly_usd.is_some()
+            || parsed.monthly_usd.is_some()
+            || parsed.pace_hourly_usd.is_some()
+            || parsed.per_request_usd.is_some();
+        if !any_field {
+            return bad_request(
+                "nothing to change: pass one or more budget fields or reset=true".into(),
+            );
+        }
+        for (name, val) in [
+            ("daily_usd", parsed.daily_usd),
+            ("weekly_usd", parsed.weekly_usd),
+            ("monthly_usd", parsed.monthly_usd),
+            ("pace_hourly_usd", parsed.pace_hourly_usd),
+            ("per_request_usd", parsed.per_request_usd),
+        ] {
+            if let Some(v) = val {
+                if !(v.is_finite() && (0.0..=1_000_000.0).contains(&v)) {
+                    return bad_request(format!("{name} must be finite and in [0, 1000000]"));
+                }
+            }
+        }
+    }
+
+    let _guard = st.web.lock_overlay();
+    let (mut overlay, load_errors) = crate::overlay::Overlay::load(&st.overlay_dir);
+    if !load_errors.is_empty() {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "overlay_unreadable",
+            &load_errors.join("; "),
+        );
+    }
+    let prev = overlay.clone();
+    if parsed.reset {
+        overlay.ondemand_budget = None;
+    } else {
+        let mut next = {
+            let rt = st.runtime();
+            rt.cfg
+                .pool
+                .get("ondemand")
+                .and_then(|p| p.budget)
+                .unwrap_or_default()
+        };
+        if let Some(v) = parsed.daily_usd {
+            next.daily_usd = v;
+        }
+        if let Some(v) = parsed.weekly_usd {
+            next.weekly_usd = v;
+        }
+        if let Some(v) = parsed.monthly_usd {
+            next.monthly_usd = v;
+        }
+        if let Some(v) = parsed.pace_hourly_usd {
+            next.pace_hourly_usd = v;
+        }
+        if let Some(v) = parsed.per_request_usd {
+            next.per_request_usd = v;
+        }
+        if let Err(e) = next.validate("overlay.ondemand") {
+            return bad_request(e);
+        }
+        overlay.ondemand_budget = Some(next);
+    }
+
+    if let Err(e) = overlay.save(&st.overlay_dir) {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "overlay_write_failed",
+            &format!(
+                "{}: {e}",
+                crate::overlay::path_for(&st.overlay_dir).display()
+            ),
+        );
+    }
+    if !crate::proxy::rebuild_now(&st, "budget update") {
+        let _ = prev.save(&st.overlay_dir);
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "overlay_rejected",
+            "merged config invalid — previous snapshot still serving",
+        );
+    }
+    Json(budget_payload(&st, overlay.ondemand_budget.is_some())).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -320,6 +320,28 @@ where
     Ok(())
 }
 
+/// Snapshot of current on-demand spend across all budget windows.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct SpendSummary {
+    pub today_usd: f64,
+    pub week_usd: f64,
+    pub month_usd: f64,
+    pub hour_usd: f64,
+}
+
+/// Live on-demand spend across the same UTC day / rolling 7d / rolling 30d /
+/// rolling 1h windows enforced by `preflight` and `admit`.
+pub fn ondemand_spend_summary(usage: &UsageLog) -> SpendSummary {
+    let now = unix_now();
+    let round6 = |v: f64| (v * 1e6).round() / 1e6;
+    SpendSummary {
+        today_usd: round6(usage.spend_since("ondemand", None, None, day_start(now))),
+        week_usd: round6(usage.spend_since("ondemand", None, None, week_start(now))),
+        month_usd: round6(usage.spend_since("ondemand", None, None, month_start(now))),
+        hour_usd: round6(usage.spend_since("ondemand", None, None, hour_start(now))),
+    }
+}
+
 /// `X-Arouter-Budget-Remaining-Today`: tightest remaining across the
 /// stacked layers, or None when no daily cap is configured anywhere.
 pub fn remaining_today(

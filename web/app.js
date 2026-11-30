@@ -39,6 +39,130 @@ function renderOverview(o) {
   $("login").hidden = true;
 }
 
+// On-demand budget management (web.toml overlay).
+function fmtUsd(v, digits) {
+  return "$" + Number(v || 0).toFixed(digits);
+}
+
+function setBudgetMsg(text, isBad) {
+  const el = $("bd-msg");
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.className = "mono";
+    return;
+  }
+  el.hidden = false;
+  el.textContent = text;
+  el.className = "mono " + (isBad ? "bad" : "good");
+}
+
+function renderBudgetData(b) {
+  const eff = b.effective || {};
+  const sp = b.spend || {};
+  const srcLabel = b.source === "overlay"
+    ? "Source: web.toml override."
+    : b.source === "config"
+      ? "Source: config.toml."
+      : "Source: unset (no caps).";
+  $("bd-source").textContent = srcLabel;
+  $("bd-reset").hidden = !b.overridden;
+
+  $("bd-daily").value = eff.daily_usd ? String(eff.daily_usd) : "0";
+  $("bd-weekly").value = eff.weekly_usd ? String(eff.weekly_usd) : "0";
+  $("bd-monthly").value = eff.monthly_usd ? String(eff.monthly_usd) : "0";
+  $("bd-pace").value = eff.pace_hourly_usd ? String(eff.pace_hourly_usd) : "0";
+  $("bd-per-req").value = eff.per_request_usd ? String(eff.per_request_usd) : "0";
+
+  const specs = [
+    ["UTC day", sp.today_usd, eff.daily_usd],
+    ["7d rolling", sp.week_usd, eff.weekly_usd],
+    ["30d rolling", sp.month_usd, eff.monthly_usd],
+    ["1h pace", sp.hour_usd, eff.pace_hourly_usd],
+    ["per request", null, eff.per_request_usd],
+  ];
+  const rows = $("budget").querySelector("tbody");
+  rows.replaceChildren();
+  for (const [label, spent, cap] of specs) {
+    const tr = document.createElement("tr");
+    const capOn = cap > 0;
+    const rem = capOn && spent != null ? cap - spent : null;
+    const cells = [
+      [label, ""],
+      [spent == null ? "—" : fmtUsd(spent, 4), ""],
+      [capOn ? fmtUsd(cap, 2) : "off", capOn ? "" : "dim"],
+      [
+        rem == null ? "—" : fmtUsd(Math.max(0, rem), 4),
+        rem == null ? "dim" : (rem <= 0 ? "bad" : "good"),
+      ],
+    ];
+    for (const [text, cls] of cells) {
+      const td = document.createElement("td");
+      if (cls) td.className = cls;
+      td.textContent = text;
+      tr.append(td);
+    }
+    rows.append(tr);
+  }
+}
+
+async function renderBudget() {
+  const r = await api("/api/budget");
+  if (r.status !== 200) return;
+  renderBudgetData(r.body);
+}
+
+function parseBudgetInput(id) {
+  const raw = $(id).value.trim();
+  if (raw === "") return 0;
+  const v = parseFloat(raw);
+  return isNaN(v) ? NaN : v;
+}
+
+$("budgetform").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  setBudgetMsg("");
+  const payload = {
+    daily_usd: parseBudgetInput("bd-daily"),
+    weekly_usd: parseBudgetInput("bd-weekly"),
+    monthly_usd: parseBudgetInput("bd-monthly"),
+    pace_hourly_usd: parseBudgetInput("bd-pace"),
+    per_request_usd: parseBudgetInput("bd-per-req"),
+  };
+  for (const [k, v] of Object.entries(payload)) {
+    if (isNaN(v) || v < 0) {
+      setBudgetMsg("error: " + k + " must be a non-negative number", true);
+      return;
+    }
+  }
+  const r = await api("/api/budget", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (r.status !== 200) {
+    setBudgetMsg("error: " + errMsg(r), true);
+    return;
+  }
+  renderBudgetData(r.body);
+  setBudgetMsg("saved on-demand budget to web.toml", false);
+});
+
+$("bd-reset").addEventListener("click", async () => {
+  setBudgetMsg("");
+  const r = await api("/api/budget", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reset: true }),
+  });
+  if (r.status !== 200) {
+    setBudgetMsg("error: " + errMsg(r), true);
+    return;
+  }
+  renderBudgetData(r.body);
+  setBudgetMsg("reset on-demand budget to config.toml", false);
+});
+
 // E10b — token management. csv fields become arrays; empty stays empty.
 const csv = (v) => v.trim() ? v.trim().split(/\s*,\s*/) : undefined;
 
@@ -331,6 +455,7 @@ async function refresh() {
     Math.max(0, Math.round((s.body.expires_unix - Date.now() / 1000) / 60)) + "m";
   const o = await api("/api/overview");
   if (o.status === 200) renderOverview(o.body);
+  renderBudget();
   renderTokens();
   renderModels();
 }

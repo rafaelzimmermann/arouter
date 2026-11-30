@@ -49,6 +49,38 @@
     <h1>overview</h1>
     <div class="grid" id="stats"></div>
 
+    <h2>on-demand budget</h2>
+    <p class="dim">
+      Spend caps for the <code>ondemand</code> pool (<code>0</code> disables a
+      cap). Changes persist in <code>web.toml</code> and apply immediately.
+      <span id="bd-source"></span>
+    </p>
+    <table id="budget"><thead>
+      <tr><th>window</th><th>spent</th><th>cap</th><th>remaining</th></tr>
+    </thead><tbody></tbody></table>
+    <form id="budgetform">
+      <label class="field"><span>daily $ (UTC)</span>
+        <input id="bd-daily" type="number" step="0.01" min="0" placeholder="0 = off">
+      </label>
+      <label class="field"><span>weekly $ (7d)</span>
+        <input id="bd-weekly" type="number" step="0.01" min="0" placeholder="0 = off">
+      </label>
+      <label class="field"><span>monthly $ (30d)</span>
+        <input id="bd-monthly" type="number" step="0.01" min="0" placeholder="0 = off">
+      </label>
+      <label class="field"><span>pace $ (1h)</span>
+        <input id="bd-pace" type="number" step="0.01" min="0" placeholder="0 = off">
+      </label>
+      <label class="field"><span>per request $</span>
+        <input id="bd-per-req" type="number" step="0.01" min="0" placeholder="0 = off">
+      </label>
+      <div class="field-actions">
+        <button type="submit">save</button>
+        <button id="bd-reset" type="button" hidden>reset to config</button>
+      </div>
+    </form>
+    <p id="bd-msg" class="mono" hidden></p>
+
     <h2>api tokens</h2>
     <p class="dim">
       `ark_…` keys for agents and teammates. The plaintext is shown once at
