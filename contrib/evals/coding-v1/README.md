@@ -53,6 +53,10 @@ python3 contrib/evals/coding-v1/run.py --out-dir /tmp/coding-v1 --max-spend-usd 
 arouter rank explain /tmp/coding-v1/coding-best.bundle.json
 arouter rank explain /tmp/coding-v1/coding-balanced.bundle.json
 arouter rank explain /tmp/coding-v1/coding-cheap.bundle.json
+
+# 5. Automated bounded weekly refresh + fail-closed shadow gate + rank apply + SIGHUP
+contrib/evals/coding-v1/refresh-production.sh --dry-run
+contrib/evals/coding-v1/refresh-production.sh --max-spend-usd 2.50
 ```
 
 ## Binding to arouter config
