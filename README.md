@@ -20,7 +20,7 @@ If any of this sounds familiar:
 
 - **Spend subscriptions first** — every quota window (used %, reset time, burn pace) is tracked live; the healthiest key serves each request; leftover quota on a window that's about to reset is deliberately drained — use it or lose it.
 - **Park cheap work locally** — low grades land on warm local models (ollama, llama.cpp, strata): already-resident models are preferred, KV caches stay hot, busy engines are skipped.
-- **Guard the paid pool** — on-demand APIs serve only as an explicit, budget-capped fallback: daily / monthly / hourly-pace / per-request caps stack (tightest wins), ordering is cheapest-within-grade, and refusals are a `402` naming the exact layer and spend. Admission is atomic — accepted estimates are *reserved* until the real cost lands, so concurrent requests can't oversubscribe a cap. No surprise bills, ever.
+- **Guard the paid pool** — on-demand APIs serve only as an explicit, budget-capped fallback: daily / weekly (rolling 7d) / monthly (rolling 30d) / hourly-pace / per-request caps stack (tightest wins), caps are configurable in `config.toml` or live from the web UI, ordering is cheapest-within-grade, and refusals are a `402` naming the exact layer and spend. Admission is atomic — accepted estimates are *reserved* until the real cost lands, so concurrent requests can't oversubscribe a cap. No surprise bills, ever.
 - **Never hang on a stalled upstream** — response-header, body-read, and SSE chunk-gap deadlines (`[timeouts]`, defaults 60s/120s) cut a stuck upstream and fail over to the next candidate; attempts per request are capped (`max_attempts`, default 3).
 - **Attribute everything** — per-caller keys give you usage, spend and budgets per person or per agent.
 
@@ -56,7 +56,9 @@ For a request that should use one configured upstream directly, select a specifi
 
 **Request estimates.** Context and cost estimates include message content blocks, tool calls/results, tool schemas, and output schemas. They use serialized bytes divided by four, so they remain estimates rather than model-specific token counts.
 
-**On-demand budgets.** Chargeable attempts pass stacked spend guards before leaving arouter: pool budget, per-profile budget, per-caller daily cap — tightest wins. Responses carry `X-Arouter-Cost-Usd` and `X-Arouter-Budget-Remaining-Today`.
+**On-demand budgets.** Chargeable attempts pass stacked spend guards before leaving arouter: pool budget (`daily_usd`, `weekly_usd`, `monthly_usd`, `pace_hourly_usd`, `per_request_usd`), per-profile budget, per-caller daily/weekly caps — tightest wins. Spend persists across restarts via `usage.jsonl`, pool caps can also be tuned live in the web UI (`web.toml`), and responses carry `X-Arouter-Cost-Usd` and `X-Arouter-Budget-Remaining-Today`.
+
+**Evidence-backed task routes.** Alongside legacy grade groups, arouter supports ranked task routes such as `arouter-coding-best`, `arouter-coding-balanced`, and `arouter-coding-cheap` (`[ranking] task_routes = true`). Rankings are built offline from reproducible local evaluations with explicit provenance and uncertainty bounds, reviewed with `arouter rank explain` and `arouter rank shadow`, atomically published with `arouter rank apply`, and safely reverted with `arouter rank rollback`. A self-contained, spend-capped `coding-v1` benchmark and fail-closed weekly refresh script live in [contrib/evals/coding-v1/](contrib/evals/coding-v1/README.md).
 
 **Local engine smarts.** arouter polls ollama (`/api/ps`) and llama.cpp/strata (`/slots`): requests prefer models that are already resident (no multi-second cold loads), skip engines mid-generation, and stick to the model that just served a caller (warm KV cache). All of it only reorders *within* a grade — never across grades or pools.
 
@@ -155,13 +157,18 @@ enabled = true
 session_ttl_hours = 12
 ```
 
-### Managing models & quotas (E10c)
+### Managing budgets, models & quotas (E10c)
 
-The dashboard's **models** panel drives the running router without a
-restart. Changes land in an overlay (`web.toml` in the state dir —
-atomic write, `0600`, picked up from hand edits within 5s) and are
-re-applied on every reload, so they survive discovery polls:
+The dashboard drives the running router without a restart. Changes land in
+an overlay (`web.toml` in the state dir — atomic write, `0600`, picked up
+from hand edits within 5s) and are re-applied on every reload, so they
+survive discovery polls:
 
+- **on-demand budget** (`GET`/`POST /api/budget`) — view live on-demand
+  spend across UTC day, rolling 7d, rolling 30d, and rolling 1h windows,
+  edit `daily_usd`, `weekly_usd`, `monthly_usd`, `pace_hourly_usd`, and
+  `per_request_usd` (`0` disables a cap), or reset back to `config.toml`
+  defaults; changes enforce immediately and persist across restarts
 - **disable / re-enable** a model — it leaves the routing set
   immediately and is never contacted (status.json lists it under
   `overlay.disabled`)
