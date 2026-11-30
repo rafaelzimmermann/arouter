@@ -54,3 +54,26 @@ arouter rank explain /tmp/coding-v1/coding-best.bundle.json
 arouter rank explain /tmp/coding-v1/coding-balanced.bundle.json
 arouter rank explain /tmp/coding-v1/coding-cheap.bundle.json
 ```
+
+## Binding to arouter config
+
+`mapping.example.toml` is the config fragment that binds these bundles to
+`[[ranking.models]]` identities. Activation resolves every candidate through
+those mappings and rejects the whole snapshot on any mismatch, so the two
+files must agree field-for-field.
+
+`cargo test --test coding_eval_binding` proves it offline (no provider
+contact, no spend):
+
+- `example_mapping_reproduces_harness_identities` — replays this runner's
+  `offering_id()`/`variant_key()` derivation and requires the config-derived
+  offering and variant key, prices, capabilities, and pools to match
+  `candidates.json` exactly. Variant-key field order is load-bearing:
+  `ModelVariant::key()` serializes in declaration order, so a reordered key
+  never matches evidence.
+- `harness_shaped_bundles_activate_against_example_mapping` — builds bundles
+  in the runner's record shape, scores them, and requires
+  `RouteTable::build` to activate all three policies with the expected
+  ordering (`best` → higher quality, `cheap` → lower price).
+
+Run it after editing `candidates.json` or the mapping fragment.

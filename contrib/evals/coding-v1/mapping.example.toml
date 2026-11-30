@@ -1,0 +1,51 @@
+# Config fragment that binds the `coding-v1` evaluation bundles to arouter
+# ranking identities.
+#
+# Every value here must match `candidates.json` field-for-field, because the
+# runner derives each offering identity (`provider`/`account`/`upstream_id`)
+# and variant key from that file, and activation rejects any snapshot whose
+# offering does not resolve through these mappings.
+#
+# `tests/coding_eval_binding.rs` asserts that correspondence offline; run it
+# after editing either file. Prices are USD per million tokens, copied from
+# the candidate spec so evidence and cost stay on one basis.
+#
+# `base_url`/`auth` are placeholders: offline ranking never contacts a
+# provider. Merge only the `[[ranking.models]]` blocks into the live config
+# after confirming the live `[[models]]` entries already declare the same
+# `context`, `capabilities`, and `pool`.
+
+[[models]]
+id = "deepseek/deepseek-v4-pro"
+grade = "A+"
+pool = ["ondemand"]
+wire = "openai"
+base_url = "https://example.invalid/v1"
+auth = "key:placeholder-not-used"
+context = 1048576
+
+[[models]]
+id = "deepseek/deepseek-flash"
+grade = "A"
+pool = ["ondemand"]
+wire = "openai"
+base_url = "https://example.invalid/v1"
+auth = "key:placeholder-not-used"
+context = 1048576
+capabilities = ["vision", "reasoning"]
+
+[[ranking.models]]
+model_id = "deepseek/deepseek-v4-pro"
+canonical_id = "deepseek/deepseek-v4-pro"
+account_ref = "deepseek-main"
+evaluation_setup = "coding-v1-temp0-max24576-py3"
+input_per_mtok = 1.32
+output_per_mtok = 3.96
+
+[[ranking.models]]
+model_id = "deepseek/deepseek-flash"
+canonical_id = "deepseek/deepseek-flash"
+account_ref = "deepseek-main"
+evaluation_setup = "coding-v1-temp0-max24576-py3"
+input_per_mtok = 0.30
+output_per_mtok = 1.20
