@@ -428,6 +428,19 @@ impl Metrics {
         }
     }
 
+    pub fn record_limit(&self, reason: &str, layer: &str, window: &str) {
+        self.counter_inc(
+            "arouter_limit_events_total",
+            "Limit decisions by reason, layer and window. Includes recoverable fallback events.",
+            &[
+                ("reason", reason.into()),
+                ("layer", layer.into()),
+                ("window", window.into()),
+            ],
+            1.0,
+        );
+    }
+
     /// A grade request found no candidates at all (429 arouter_exhausted).
     pub fn record_exhausted(
         &self,

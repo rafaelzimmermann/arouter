@@ -441,6 +441,11 @@ pub(crate) async fn try_candidates(
                 // E3b: a 429 is ground truth — the provider is exhausted
                 // until Retry-After says otherwise, whatever its quota
                 // API last claimed.
+                if code == 429 {
+                    st.metrics
+                        .record_limit("upstream_429", "provider", "unknown");
+                    tracing::warn!(event = "arouter_limit", reason = "upstream_429", provider = %prefix, model = m.id, "upstream rate limited attempt");
+                }
                 if harvest && code == 429 {
                     let ra = resp
                         .headers()

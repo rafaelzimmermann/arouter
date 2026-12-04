@@ -837,6 +837,11 @@ impl<'a> CandidateSet<'a> {
             ordered =
                 crate::localeng::boost_sticky_by_rank(ordered, &st.sticky, &caller.name, rank);
         }
+        if ordered.is_empty() && !quota_excluded.is_empty() {
+            st.metrics
+                .record_limit("pool_exhausted", "provider", "unknown");
+            tracing::warn!(event = "arouter_limit", reason = "pool_exhausted", pool, models = ?quota_excluded, "quota excluded every eligible candidate");
+        }
         if ordered.is_empty() {
             let pool_models: Vec<String> = reg
                 .models
@@ -880,6 +885,13 @@ async fn handle_chat(
         Ok(c) => c,
         Err(CallerErr::Unauthorized(msg)) => return wire_error(wire, 401, "unauthorized", msg),
         Err(CallerErr::BudgetExhausted { retry_after_secs }) => {
+            st.metrics.record_limit("token_denied", "token", "daily");
+            tracing::warn!(
+                event = "arouter_limit",
+                reason = "token_denied",
+                retry_after_secs,
+                "token daily budget exhausted"
+            );
             let mut r = wire_error(
                 wire,
                 429,
@@ -1216,6 +1228,18 @@ async fn handle_chat(
     if let Some(e) = &final_err {
         if let Some(d) = &e.denial {
             if e.denials == e.attempts {
+                st.metrics.record_limit("budget_denied", d.layer, d.window);
+                tracing::warn!(
+                    event = "arouter_limit",
+                    reason = "budget_denied",
+                    layer = d.layer,
+                    window = d.window,
+                    spent_usd = d.spent,
+                    estimate_usd = d.est,
+                    cap_usd = d.cap,
+                    profile,
+                    "request exceeds spend cap"
+                );
                 return budget_error(d, profile, &raw_model, wire);
             }
         }
