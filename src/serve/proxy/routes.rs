@@ -1017,6 +1017,12 @@ async fn handle_chat_restricted(
                     true
                 } else {
                     st.metrics.record_security_blocked(category.as_str());
+                    tracing::warn!(
+                        event = "arouter_security_blocked",
+                        reason = category.as_str(),
+                        location = %location,
+                        "request blocked by secret detection"
+                    );
                     return crate::security::policy::secret_detected_error(wire == Wire::Anthropic);
                 }
             }
@@ -1255,8 +1261,15 @@ async fn handle_chat_restricted(
                 Some(crate::security::Restriction)
             }
             crate::security::policy::Decision::RejectDetected => {
-                if let crate::security::scanner::Verdict::Detected { category, .. } = &verdict {
+                if let crate::security::scanner::Verdict::Detected { category, location } = &verdict
+                {
                     st.metrics.record_security_blocked(category.as_str());
+                    tracing::warn!(
+                        event = "arouter_security_blocked",
+                        reason = category.as_str(),
+                        location = %location,
+                        "request blocked by secret detection"
+                    );
                 }
                 return crate::security::policy::secret_detected_error(wire == Wire::Anthropic);
             }

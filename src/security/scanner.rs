@@ -94,10 +94,10 @@ impl State<'_> {
         };
         // Valid serialized data gets structural password/cloud handling.
         // Scan the raw representation for format-based credentials too.
-        if embedded.is_some() && field.is_some() {
-            // Preserve populated outer-field semantics independently of the
-            // representation inside that field.
-            if let Some(category) = patterns::detect("populated", field, self.cfg) {
+        if embedded.is_some() && field.is_some() && !matches!(trimmed, "{}" | "[]") {
+            // Preserve outer-field value checks (e.g. bracketed password strings
+            // like `"[12345]"`) while still validating the actual value shape.
+            if let Some(category) = patterns::detect(trimmed, field, self.cfg) {
                 return Some(Verdict::Detected {
                     category,
                     location: path.into(),
@@ -171,9 +171,9 @@ impl State<'_> {
                 }
                 None
             }
-            // Numeric and boolean populated password fields are also secrets.
-            Value::Number(_) | Value::Bool(_) => self.text(&value.to_string(), path, field, depth),
-            Value::Null => None,
+            // Numeric populated password fields are also secrets; booleans are never credentials.
+            Value::Number(_) => self.text(&value.to_string(), path, field, depth),
+            Value::Bool(_) | Value::Null => None,
         }
     }
 }
@@ -280,7 +280,7 @@ mod tests {
     }
     #[test]
     fn keys_are_scanned_but_never_exposed() {
-        let secret = format!("sk-proj-{}", "a".repeat(48));
+        let secret = format!("sk-proj-{}", "0123456789abcdef".repeat(3));
         let result = inspect(json!({"metadata":{secret.clone():"ordinary"}}));
         assert_eq!(
             result,

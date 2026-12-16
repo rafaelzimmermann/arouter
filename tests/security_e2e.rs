@@ -646,11 +646,15 @@ async fn every_detection_category_blocks_with_zero_remote_requests() {
     cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
     let t = test_app(cfg);
     let cases = [
-        ("cloud credential", format!("AKIA{}", "S".repeat(16))),
-        ("token", format!("ghp_{}", "t".repeat(36))),
+        ("cloud credential", "AKIA0123456789ABCDEF".to_string()),
+        (
+            "token",
+            "ghp_0123456789abcdef0123456789abcdef0123".to_string(),
+        ),
         (
             "private key",
-            "-----BEGIN OPENSSH PRIVATE KEY-----".to_string(),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACB7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1+fWIcPm15AwAAAIhK3qP0vL8n\n-----END OPENSSH PRIVATE KEY-----"
+                .to_string(),
         ),
         (
             "connection string",
@@ -921,13 +925,24 @@ async fn documentation_style_examples_reach_the_provider() {
     let mut cfg = Config::default();
     cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
     let t = test_app(cfg);
-    for content in [
+    let cases = [
         "auth = \"env:OPENROUTER_API_KEY\"",
         "Authorization: Bearer ${ANTHROPIC_API_KEY}",
+        "Authorization: Bearer apikey",
+        "Authorization: Bearer YOUR_API_KEY",
         "postgres://app:${DB_PASSWORD}@localhost/db",
         "api_key = <REDACTED>",
+        "apiKey = \"apikey\"",
+        "password = apikey",
+        "pub fn validate_password(password: &str) -> Result<(), String>",
+        "It is basic routing. Use basic api-keys with bearer authentication.",
+        "const PEM_HEADER: &str = \"-----BEGIN OPENSSH PRIVATE KEY-----\";",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----",
+        "AKIAIOSFODNN7EXAMPLE",
         "x-api-key: ${GEMINI_API_KEY}",
-    ] {
+    ];
+    let expected_hits = cases.len();
+    for content in cases {
         let body = serde_json::json!({
             "model": "B",
             "messages": [{"role": "user", "content": content}]
@@ -936,5 +951,5 @@ async fn documentation_style_examples_reach_the_provider() {
         let resp = post_json(&t.app, "/v1/chat/completions", body).await;
         assert_eq!(resp.status(), StatusCode::OK, "{content}");
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    assert_eq!(hits.load(Ordering::SeqCst), expected_hits);
 }

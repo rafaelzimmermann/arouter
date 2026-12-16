@@ -1,8 +1,9 @@
 # Secret detection — evaluation results (T11)
 
-**Status** — Evaluated. Corpus: `tests/fixtures/secret-detection-corpus.json`
-(34 positives, 24 negatives, 5 known-gap cases), pinned by
-`tests/security_detection_eval.rs`.
+**Status** — Evaluated (Gitleaks v8.30-aligned catalog). Corpus:
+`tests/fixtures/secret-detection-corpus.json` (36 positives, 39 negatives,
+5 known-gap cases), pinned by `tests/security_detection_eval.rs` alongside a
+live coding-agent dogfood check over `arouter`'s own source and docs.
 
 ## Method
 
@@ -17,39 +18,53 @@ synthetic; it exercises rule shapes, not real-world leak distributions.
 
 | Metric | Result |
 | --- | --- |
-| Recall on labeled positives | **34/34 (100%)**, each with the expected category |
-| False positives on labeled negatives | **0/24** |
+| Recall on labeled positives | **36/36 (100%)**, each with the expected category |
+| False positives on labeled negatives | **0/39** |
+| Coding-agent repo dogfood (`src/` + `docs/` + `config.example.toml`) | **0 false positives** |
 | Scanner vs text-level agreement | identical (no walk-induced FPs, no lost or reclassified positives) |
 
-Positive coverage by category: OpenAI (legacy/project), Anthropic, Gemini
-keys (`api_key`); AWS access-key IDs and secret assignments
-(`cloud_credential`); GitHub (classic/OAuth/fine-grained), GitLab, Slack
-bot/app/app-level tokens (`token`); PEM private keys in every form the
-catalog matches — RSA, EC, DSA, generic, OpenSSH, encrypted
-(`private_key`); password fields (string and numeric), env/inline/quoted
-assignments (`password`); Postgres/MySQL/MongoDB/Redis URIs
-(`connection_string`); Bearer JWT, Basic auth, compact
-`Authorization:Bearer` headers (`authorization`); and credentials in
-prose or inside serialized tool arguments.
+Positive coverage by category: OpenAI (legacy/project), Anthropic, Gemini,
+OpenRouter keys (`api_key`); AWS access-key IDs, AWS secret assignments, and
+Azure AD client secrets (`cloud_credential`); GitHub
+(classic/OAuth/fine-grained), GitLab, Slack bot/app/app-level tokens and
+incoming webhooks (`token`); full PEM/OpenSSH private-key blocks (>= 64
+base64 payload chars with entropy >= 3.0) in every form the catalog
+matches — RSA, EC, DSA, generic, OpenSSH, encrypted (`private_key`);
+password fields (string and numeric), env/inline/quoted assignments
+(`password`); Postgres/MySQL/MongoDB/Redis URIs (`connection_string`);
+Bearer JWT, Basic auth, compact `Authorization:Bearer` headers, and
+`curl -u user:pass` (`authorization`); and credentials in prose or inside
+serialized tool arguments.
 
 Negative coverage (clean): UUIDs, SHA-256/MD5 hex, base64 image/data
-blobs, prose, code, env refs (`Bearer ${API_TOKEN}`, `DB_PASSWORD=${DB_PASS}`),
-`<REDACTED>` placeholders, questions about passwords, versions, URLs
-without credentials, IP:port, dates, long identifiers, a bare JWT without
-an authorization scheme, `auth = "env:OPENROUTER_API_KEY"` config style,
-lookalike words (`risk-management`, `flask-based`), and a hex nonce under
-a `client_secret`-named field.
+blobs, prose (including sentences with `basic` and `bearer`), Rust/TS source
+code (`pub fn validate_password(password: &str)`, `interface Login`), bare
+PEM header string literals (`-----BEGIN PRIVATE KEY-----`), truncated
+documentation PEM stubs (`MIIE...`), `apikey` keywords and placeholders
+(`Authorization: Bearer apikey`, `Authorization: Bearer YOUR_API_KEY`,
+`"apiKey": "apikey"`, `"apiKey": "local"`, `"password": "apikey"`,
+`"password": "string"`), boolean flags (`"require_password": "false"`),
+AWS `*EXAMPLE` doc keys (`AKIAIOSFODNN7EXAMPLE`), repeated-char dummy tokens
+(`ghp_xxxx…`), env refs (`Bearer ${API_TOKEN}`, `DB_PASSWORD=${DB_PASS}`,
+`DB_PASSWORD=$DB_PASS`), `<REDACTED>` placeholders, questions about
+passwords, versions, URLs without credentials, IP:port, dates, long
+identifiers, a bare JWT without an authorization scheme,
+`auth = "env:OPENROUTER_API_KEY"` config style, lookalike words
+(`risk-management`, `flask-based`), and a hex nonce under a
+`client_secret`-named field.
 
 ## Entropy (`detect_high_entropy`)
 
-Measured with the toggle on: **0/24 false positives** on the negative
-corpus. Two mechanisms hold the line: the context gate (only values under
-`secret`/`token`-named fields are eligible) blocks hashes, UUIDs and
-encoded data, and the hex alphabet itself caps per-character entropy at
-4 bits — below the 4.5 threshold — so even a 64-char hex nonce under
-`client_secret` stays clean. The toggle additionally catches unlabelled
-high-entropy values under secret-named fields (e.g. a random 35-char
-`client_secret`), which the format rules miss.
+Measured with the toggle on: **0/39 false positives** on the negative
+corpus. Three mechanisms hold the line: the Gitleaks-aligned field gate
+(only values under `secret`/`token`/`apikey`-named fields are eligible,
+excluding LLM/pagination metadata like `max_tokens` and `next_page_token`),
+the identifier/stopword allowlist (`^[A-Za-z_.-]+$` and sequential alphabet
+tables), and the hex alphabet cap at 4 bits — below the 4.5 threshold — so
+even a 64-char hex nonce under `client_secret` stays clean. The toggle
+additionally catches unlabelled high-entropy values under secret-named
+fields (e.g. a random 35-char `client_secret` or `apiKey`), which the format
+rules miss.
 
 **Decision: default stays `false`.** The corpus is synthetic and small;
 the context gate has not been evaluated against real coding-agent

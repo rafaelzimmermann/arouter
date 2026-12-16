@@ -175,3 +175,48 @@ fn scanner_over_full_payloads_matches_text_level_results() {
     }
     assert_eq!(fps, 0, "scanner introduced false positives");
 }
+
+#[test]
+fn coding_agent_context_from_repo_sources_and_docs_stays_clean() {
+    // Regression guard for live coding-agent traffic: pasting arouter's own
+    // auth, admin-password, wire, config, and security production code/docs
+    // into chat messages must never trigger false-positive secret blocks.
+    let cfg = SecurityConfig::default();
+    let patterns_prod = include_str!("../src/security/patterns.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    for (name, content) in [
+        ("src/security/patterns.rs (prod)", patterns_prod),
+        ("src/ops/admin.rs", include_str!("../src/ops/admin.rs")),
+        ("src/ops/init.rs", include_str!("../src/ops/init.rs")),
+        ("src/wire/codex.rs", include_str!("../src/wire/codex.rs")),
+        (
+            "config.example.toml",
+            include_str!("../config.example.toml"),
+        ),
+        (
+            "docs/secret-detection-plan.md",
+            include_str!("../docs/secret-detection-plan.md"),
+        ),
+        (
+            "docs/secret-detection-evaluation.md",
+            include_str!("../docs/secret-detection-evaluation.md"),
+        ),
+    ] {
+        let payload = serde_json::json!({
+            "model": "A",
+            "messages": [{"role": "user", "content": content}]
+        });
+        let verdict = arouter::security::scanner::scan(
+            &payload,
+            &cfg,
+            arouter::security::scanner::Limits::default(),
+        );
+        assert_eq!(
+            verdict,
+            arouter::security::scanner::Verdict::Clean,
+            "{name} triggered false positive: {verdict:?}"
+        );
+    }
+}

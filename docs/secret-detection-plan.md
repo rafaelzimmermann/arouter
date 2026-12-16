@@ -37,31 +37,44 @@ destinations. A route name, loopback address or local bridge that relays to a
 remote service cannot establish trust on its own. Treat unknown destinations
 as remote.
 
-## Detection rules
+## Detection rules (Gitleaks-aligned)
 
 Walk nested JSON objects and arrays, checking field names in context and
 scanning text values. Cover system and developer prompts, conversation history,
 tool arguments and results, pasted code, configuration and metadata. Include
-serialized JSON inside tool arguments. Bound scanning work and compile patterns
-once at startup.
+serialized JSON inside tool arguments. Bound scanning work and keep detectors
+static and zero-compilation per request.
 
-| Credential | Initial detection method |
+Detection follows the **Gitleaks v8.30** rule model: every rule extracts the
+candidate **secret value** (never matching on a keyword, variable name, or bare
+header alone) and runs it through:
+1. **Format / prefix / context extraction** (secret group isolation).
+2. **Per-rule Shannon entropy floor** so dummy padding (`aaaa…`, `xxxx…`),
+   ordinary words (`apikey`, `token`, `string`), and type names never fire.
+3. **Global + per-rule allowlists and stopwords** (booleans/nulls, repeated
+   single-character runs, `$VAR` / `${VAR}` / `{{…}}` / `%VAR%` / `env:…` /
+   `<placeholder>` references, file paths, code identifiers/expressions matching
+   `^[A-Za-z_.-]+$` on token/key rules, and placeholder stopwords such as
+   `apikey`, `your_api_key`, `example`, `placeholder`, `dummy`).
+
+| Credential | Gitleaks-aligned detection method |
 | --- | --- |
-| AI provider keys | Known OpenAI, Anthropic and Gemini key formats |
-| Cloud credentials | AWS, Azure and GCP signatures and assignment context |
-| Access tokens | Known GitHub, GitLab and Slack token formats |
-| Private keys | PEM and OpenSSH private key markers |
-| Passwords | Populated password fields, environment variables and assignments |
-| Connection strings | Credentials embedded in database URIs |
-| Authorization values in content | Bearer and Basic credential patterns |
-| Other secrets | Optional high entropy detection with contextual checks |
+| AI provider keys (`api_key`) | OpenAI (`sk-proj-`, `sk-svcacct-`, `sk-admin-`, `T3BlbkFJ`, alphanumeric legacy `sk-`), Anthropic (`sk-ant-`), OpenRouter (`sk-or-v1-`), and GCP/Gemini (`AIza[A-Za-z0-9_-]{35}`) with entropy floors (≥ 3.0–3.5) and example allowlists |
+| Cloud credentials (`cloud_credential`) | AWS access key IDs (`AKIA`, `ASIA`, `ABIA`, `ACCA`, `A3T…`, 20 chars, entropy ≥ 3.0, excluding `*EXAMPLE`), AWS Bedrock (`ABSK…`), Azure AD client secrets (`…Q~…`), and cloud secret fields/assignments (`aws_secret_access_key`, `aws_session_token`, `accountkey`) requiring ≥ 24–32 token chars, non-identifier shape, and entropy ≥ 3.3 |
+| Access tokens (`token`) | GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), GitLab (`glpat-`, `gldt-`, `glrt-`, `glsoat-`, `glft-`, `glffct-`, `glptt-`, `gloas-`), and Slack (`xox[bpare]-`, `xapp-`, `hooks.slack.com/…`) formats with entropy floors (≥ 2.5–3.0) |
+| Private keys (`private_key`) | Full PEM / OpenSSH / PGP private-key blocks (`-----BEGIN … PRIVATE KEY( BLOCK)?-----` through `-----END … KEY( BLOCK)?-----`) containing ≥ 64 base64 payload characters with entropy ≥ 3.0 (never bare header literals or `MIIE...` doc stubs) |
+| Passwords (`password`) | Populated password fields and config/env assignments (`=` or quoted/YAML `:`), excluding boolean/policy flags (`has_password`, `require_password`, JSON booleans), comparison/path operators (`==`, `::`), code types/expressions (`&str`, `string`, `req.password`), and placeholder stopwords (`apikey`, `password`, `example`, `$PASSWORD`, `<REDACTED>`) |
+| Connection strings (`connection_string`) | Credentials embedded in `user:password@host` database URIs, subject to global placeholder/env-ref/stopword allowlists |
+| Authorization values (`authorization`) | `Bearer` JWTs (`Bearer eyJ…`), `curl -u user:pass`, header-scoped `Basic <base64>` (valid `user:password` base64), and `Bearer` tokens requiring non-identifier values (not `^[A-Za-z_.-]+$`) with length and entropy floors (≥ 12 chars & entropy ≥ 3.0 in `Authorization` headers; ≥ 16 chars & entropy ≥ 3.3 standalone) |
+| Other secrets (`high_entropy`) | Optional Gitleaks `generic-api-key`-style entropy detection (≥ 4.5, 32–256 chars, non-identifier) under secret/token/api-key fields, excluding LLM/pagination metadata fields (`max_tokens`, `prompt_tokens`, `page_token`, `public_key`, `idempotency_key`, etc.) |
 
-Allow ordinary questions about passwords, environment references such as
-`Bearer ${API_TOKEN}`, and explicit placeholders such as `<REDACTED>`.
-Ignore only the placeholder itself and continue scanning the rest of the text.
-Keep generic entropy checks off by default to reduce false positives on hashes,
-UUIDs and encoded data. Unlabelled passwords, binary attachments and obfuscated
-credentials may evade these checks.
+Allow ordinary questions about passwords or API keys, code/type definitions,
+environment references (`Bearer ${API_TOKEN}`, `$API_KEY`, `env:OPENROUTER_API_KEY`),
+placeholder words (`apikey`, `YOUR_API_KEY`, `<REDACTED>`), and source files
+discussing PEM headers. Ignore only the placeholder or non-secret token itself
+and continue scanning the rest of the text. Keep generic entropy checks off by
+default to reduce false positives on hashes, UUIDs and encoded data. Unlabelled
+passwords, binary attachments and obfuscated credentials may evade these checks.
 
 ### Inspection limits
 
