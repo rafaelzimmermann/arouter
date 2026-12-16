@@ -44,6 +44,92 @@ To deploy a specific commit already present on `origin/main`, set
 commit and run the same command; the script builds the image from that commit
 and recreates the service with its versioned image tag.
 
+## Zero-downtime (blue/green) deploy
+
+`deploy` recreates the service container, which briefly returns 502s through
+nginx (stop old → start new → config load + discovery). When nginx fronts the
+service — the confirmed production layout — use `bluegreen` instead and no
+request is dropped:
+
+```sh
+./scripts/production.sh bluegreen production
+```
+
+That one command works from `.production.env` at the repo root (gitignored;
+copy it from `.production.env.example` — it holds only paths and names, never
+credentials). The equivalent explicit form:
+
+```sh
+AROUTER_DOCKER_CONTEXT=default \
+AROUTER_PROD_COMPOSE_FILE=/home/spike/srv/arouter/docker-compose.yml \
+AROUTER_PROD_SERVICE=arouter \
+AROUTER_NGINX_CONF_FILE=/home/spike/srv/arouter/nginx/conf.d/arouter.conf \
+AROUTER_NGINX_CONTAINER=arouter-nginx-1 \
+AROUTER_VHOST=arouter.tmpfile42.cloud \
+./scripts/production.sh bluegreen production
+```
+
+### What it does
+
+1. Resolves and builds the image exactly like `deploy` (same commit pinning
+   and Compose image check).
+2. Starts a **green** container (`arouter-green`) with the new image on the
+   same network and volumes as the running service, cloning network,
+   bind mounts, environment, user, entrypoint and command from the live
+   container. Green gets **no** restart policy and **no** published host
+   ports — those stay on the blue container until the Compose recreate.
+3. Waits for green's `/healthz` before touching anything.
+4. Starts a background **prober** that requests `/healthz` through the public
+   vhost (via nginx's published port) every 250 ms for the whole window. The
+   script fails if a single request is dropped.
+5. **Cutover:** rewrites the nginx upstream from `http://arouter:` to
+   `http://arouter-green:` (the conf must contain exactly one such reference)
+   and reloads nginx — reloads are graceful, in-flight requests finish on the
+   old worker processes. Verifies the vhost serves green.
+6. **Durable swap:** recreates the Compose service with the new image
+   (`compose up -d --no-deps`), exactly as `deploy` does. Users keep being
+   served by green, so this recreate causes no downtime. Waits for the new
+   container's `/healthz` and verifies the restart policy.
+7. **Flip back:** restores the original nginx conf, reloads, verifies the
+   vhost, stops the prober, checks the probe log, and removes green.
+
+### Failure semantics
+
+- Before cutover (build, green start, green health): nothing user-visible was
+  touched; green is removed and the script exits non-zero.
+- Cutover/reload failure: the nginx conf is restored and reloaded, green is
+  removed, exit non-zero.
+- New image unhealthy after cutover: nginx is still serving the (healthy)
+  green container; the script attempts rollback by recreating the Compose
+  service with the **old** image and, if healthy, flips nginx back and exits
+  with a rollback report. If the rollback also fails, nginx is left serving
+  green (kept running) with an explicit manual-resolution message.
+- Any dropped vhost request (prober failure) makes the script exit non-zero
+  with the failure log, after completing the structural swap.
+
+On unexpected exit the cleanup trap removes green unless nginx is currently
+serving it — a green container left behind is always intentional and safe.
+
+### Operational notes
+
+- **nginx prerequisites:** the upstream must be a per-request variable
+  (`set $upstream http://arouter:3929;`) with a Docker-embedded-DNS
+  `resolver` directive (the confirmed `conf.d/arouter.conf` pattern), so
+  flipped upstreams resolve without restarts. The script validates both.
+- **Shared state during overlap:** blue and green run concurrently for the
+  cutover window and share the state volume. `usage.jsonl` is opened with
+  `O_APPEND` and each record is a single-line write, so concurrent appends
+  interleave safely. The overlap is minutes at most.
+- **Prometheus:** scrapes blue's published `127.0.0.1:3929` throughout; only
+  the seconds-long Compose recreate can drop scrapes (never user requests).
+- **Rehearsal:** running `bluegreen` while the service already runs the same
+  SHA is a harmless drill — Compose does not recreate an unchanged service,
+  but green start, cutover, flip-back and probing all execute for real. It is
+  a good way to validate the path (and it is how this procedure was tested).
+- **Rollback across versions:** `AROUTER_DEPLOY_SHA=<previous-good-commit>
+  bluegreen production` builds and blue/greens back to the old commit with
+  the same zero-downtime guarantees.
+
 ## Container contract
 
 The checked-in Dockerfile builds the release binary with `cargo build
