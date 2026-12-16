@@ -254,6 +254,9 @@ poll_secs = 30               # 0 = off (routing then ignores residency)
 [[local_engines.engines]]
 url  = "http://127.0.0.1:11434"   # engine root, no /v1
 kind = "auto"                     # auto | ollama | llamacpp
+# trusted = true                  # mark as a trusted destination for
+                                   # secret-detected requests (loopback only,
+                                   # see [security] below)
 
 # [[local_engines.engines]]
 # url  = "http://127.0.0.1:8081"   # strata / llama.cpp server
@@ -270,6 +273,57 @@ kind = "auto"                     # auto | ollama | llamacpp
 # Origin/Host match. Disabling this removes /, /app.js, /style.css,
 # /api/setup, /api/login and /api/*; the proxy surface (/v1/...) is
 # unaffected.
+
+# ─────────────────────────── secret detection (security) ───────────────────────────
+# Configuration surface for local secret detection. NOTE: as of this
+# writing this section is parsed and validated but inert — enforcement
+# (request scanning and destination restriction) lands with tasks T6/T8
+# and is gated on the T10 release checks. Until then these flags do
+# nothing. Detection is heuristic, not a guarantee: it catches the
+# common credential shapes (provider keys, private keys, tokens,
+# passwords, connection strings) but unlabelled or obfuscated secrets
+# can still pass. Scanning, when active, is entirely local; matched
+# values never appear in errors, logs, traces or metrics.
+#
+# `enabled` is the master switch: false skips scanning entirely and
+# overrides every other flag (the flags are kept so you can pause
+# scanning without losing your policy settings).
+
+[security]
+enabled = true                # master switch (false = no scanning, no blocks)
+block_local = false           # true = reject matches even for trusted local engines
+detect_api_keys = true        # OpenAI / Anthropic / Gemini key formats
+detect_passwords = true       # populated password fields and assignments
+detect_private_keys = true    # PEM and OpenSSH private key markers
+detect_tokens = true          # GitHub, GitLab, Slack token formats
+detect_connection_strings = true  # credentials in database URIs
+detect_high_entropy = false   # off by default: overmatches hashes, UUIDs, encoded data
+
+# A local engine can be marked as a trusted destination for requests that
+# contain detected credentials. Trust is explicit (default false) and
+# loopback-only: arouter refuses to load a config where `trusted = true`
+# points at a non-loopback url or one carrying user:password@ userinfo.
+# Trusted engines must be direct local inference (no remote bridge, no
+# redirects); unknown destinations are always treated as remote.
+
+# [[local_engines.engines]]
+# url = "http://127.0.0.1:11434"
+# kind = "auto"
+# trusted = true
+#
+# `trusted = true` requires a literal loopback IP (localhost is rejected),
+# no user:password@ userinfo, and no query or fragment — arouter refuses
+# to load a config where a trusted engine violates any of these, so a
+# config that passes never fails dispatch eligibility at request time.
+#
+# Note: the local exemption is conservative. A detected request on the
+# local surface is only exempted when EVERY model selectable by its
+# route (including fallback targets) is local-only — one mixed-pool
+# model (`pool = ["local", "quota"]`) or any remote fallback disables
+# the exemption for all local requests (they then get a plain 400).
+#
+# Compatibility note: unknown keys in [[local_engines.engines]] entries
+# are now a load error (previously ignored).
 
 [web]
 enabled = true

@@ -265,6 +265,8 @@ error; and JSON-schema keys Google's `Schema` type rejects (`$schema`,
 - [Grading and discovery](docs/grading.md) — catalog, heuristic, discovery, provenance.
 - [Model classification and weekly ranking plan](docs/model-ranking-plan.md) — proposed task policies, security investigations, provider adapters, and automatic ranking refresh.
 - [Profiles](docs/profiles.md) — visibility, preference/fallback overlays, budget precedence.
+- [Secret detection](docs/secret-detection-plan.md) — design and task breakdown for credential scanning, trusted local engines, and destination enforcement.
+- [Secret detection evaluation](docs/secret-detection-evaluation.md) — corpus recall/false-positive results, measured scan performance, resilience checks, operator guidance.
 
 ## Integration tests
 

@@ -72,6 +72,24 @@ pub const H_MODEL_COOLDOWN: &str =
 pub const H_MODEL_FAIL_RATIO: &str =
     "Model failure ratio over the health circuit window (normally 1h).";
 
+// ── secret detection (T9, docs/secret-detection-plan.md) ──
+
+pub const N_SECURITY_BLOCKED: &str = "arouter_security_blocked_total";
+pub const H_SECURITY_BLOCKED: &str =
+    "Requests rejected before forwarding because the payload scan found a \
+     credential (reason = rule category), could not finish (inspection_incomplete), \
+     or had no scan worker available (scan_overload). Payloads and matched values \
+     never appear in metrics.";
+pub const N_SECURITY_SCAN: &str = "arouter_security_scan_duration_seconds";
+pub const H_SECURITY_SCAN: &str =
+    "Wall-clock duration of payload secret scans, including worker admission \
+     and blocking scan time.";
+/// Buckets (seconds) tuned for sub-millisecond clean scans through
+/// multi-megabyte coding-agent contexts.
+pub const SECURITY_SCAN_BUCKETS: &[f64] = &[
+    0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0,
+];
+
 /// Default buckets (seconds) for request latency.
 pub const LATENCY_BUCKETS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
 /// Default buckets (seconds) for streaming TTFB.
@@ -428,6 +446,31 @@ impl Metrics {
         }
     }
 
+    /// T9: a secret-detection rejection. `reason` is one of the fixed
+    /// scanner categories, `inspection_incomplete`, or `scan_overload` —
+    /// never any payload-derived string. Incurred on the reject path,
+    /// after the response has been chosen, so a failure to record can
+    /// never change the verdict.
+    pub fn record_security_blocked(&self, reason: &str) {
+        self.counter_inc(
+            N_SECURITY_BLOCKED,
+            H_SECURITY_BLOCKED,
+            &[("reason", reason.into())],
+            1.0,
+        );
+    }
+
+    /// T9: scan wall-clock duration (admission + blocking scan).
+    pub fn record_security_scan(&self, seconds: f64) {
+        self.histogram_observe(
+            N_SECURITY_SCAN,
+            H_SECURITY_SCAN,
+            SECURITY_SCAN_BUCKETS,
+            &[],
+            seconds,
+        );
+    }
+
     pub fn record_limit(&self, reason: &str, layer: &str, window: &str) {
         self.counter_inc(
             "arouter_limit_events_total",
@@ -635,6 +678,28 @@ mod tests {
         assert!(out.contains("# HELP arouter_requests_total Routed requests"));
         assert!(out.contains("# TYPE arouter_requests_total counter"));
         assert!(out.contains("arouter_requests_total{caller=\"alice\",status=\"ok\"} 2\n"));
+    }
+
+    #[test]
+    fn security_families_render_with_fixed_reason_labels() {
+        let m = Metrics::new();
+        m.record_security_blocked("api_key");
+        m.record_security_blocked("inspection_incomplete");
+        m.record_security_blocked("scan_overload");
+        m.record_security_scan(0.004);
+        let out = m.render();
+        assert!(out.contains("# TYPE arouter_security_blocked_total counter\n"));
+        assert!(out.contains("arouter_security_blocked_total{reason=\"api_key\"} 1\n"));
+        assert!(
+            out.contains("arouter_security_blocked_total{reason=\"inspection_incomplete\"} 1\n")
+        );
+        assert!(out.contains("arouter_security_blocked_total{reason=\"scan_overload\"} 1\n"));
+        assert!(out.contains("# TYPE arouter_security_scan_duration_seconds histogram\n"));
+        assert!(out.contains("arouter_security_scan_duration_seconds_bucket{le=\"0.005\"} 1\n"));
+        assert!(out.contains("arouter_security_scan_duration_seconds_count 1\n"));
+        // no payload-derived values can appear: only fixed labels exist
+        assert!(!out.contains("synthetic"));
+        assert!(!out.contains("sk-"));
     }
 
     #[test]

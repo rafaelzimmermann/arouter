@@ -30,6 +30,10 @@ pub(crate) struct AttemptErr {
     pub(crate) denial: Option<budget::Denial>,
     pub(crate) attempts: usize,
     pub(crate) denials: usize,
+    /// T8: security policy rejection (untrusted destination, cloud
+    /// adapter, restricted-client failure, restricted redirect). Terminal —
+    /// the caller must not retry, fail over, or cross-pool.
+    pub(crate) policy_rejection: bool,
 }
 
 /// Walk an ordered candidate list: budget preflight (ondemand), then one
@@ -52,15 +56,21 @@ pub(crate) async fn try_candidates(
     cross_from: Option<&str>,
     wire: Wire,
     t0: Instant,
+    restriction: Option<crate::security::Restriction>,
 ) -> Result<Response, AttemptErr> {
     let mut err = AttemptErr {
         last_error: String::from("all candidates failed"),
         denial: None,
         attempts: 0,
         denials: 0,
+        policy_rejection: false,
     };
     let max_attempts = rt.cfg.timeouts.max_attempts.max(1);
     let mut upstream_attempts = 0usize;
+    // T8: one restricted client per restricted request — no proxies, no
+    // redirects — built once here instead of per attempt.
+    let restricted_http = restriction
+        .and_then(|_| crate::security::destination::restricted_client(&rt.cfg.timeouts).ok());
     // Role rewrites are per-model (an upstream may reject a role a
     // sibling accepts), so restore the caller's original `messages`
     // before applying each candidate's map — a failed attempt with a
@@ -196,6 +206,18 @@ pub(crate) async fn try_candidates(
         }
         apply_role_map(payload, &m.role_map);
         payload["model"] = serde_json::Value::String(m.upstream_name.clone());
+        // T8: restricted requests must not reach cloud adapters — their
+        // destinations are remote by construction. Terminal, sanitized,
+        // never retried or failed over.
+        if restriction.is_some() && m.wire != WireKind::OpenAi {
+            return Err(AttemptErr {
+                last_error: "restricted request cannot use cloud adapters".into(),
+                denial: None,
+                attempts: 0,
+                denials: 0,
+                policy_rejection: true,
+            });
+        }
         // E7: native Codex subscription wire — translate to the Codex
         // Responses endpoint under the CLI login, translate back.
         if m.wire == WireKind::Codex {
@@ -257,10 +279,41 @@ pub(crate) async fn try_candidates(
             }
         }
         let url = format!("{}/chat/completions", m.base_url);
-        let mut rb = st.http.post(&url).json(&payload);
-        if let Some(key) = &m.api_key {
-            rb = rb.bearer_auth(key);
-        }
+        // T8: authorize the exact final URL before dispatch. Restricted
+        // requests dispatch through a client with no proxy and no
+        // automatic redirects; any 3xx is a terminal policy rejection
+        // whose Location and body are never propagated.
+        let rb = if let Some(restriction) = restriction {
+            if restriction.authorize(&rt.cfg, &url).is_err() {
+                return Err(AttemptErr {
+                    last_error: "restricted request destination is not a trusted \
+                                 endpoint (policy rejection, not retried)"
+                        .into(),
+                    denial: None,
+                    attempts: upstream_attempts,
+                    denials: 0,
+                    policy_rejection: true,
+                });
+            }
+            match restricted_http.as_ref() {
+                Some(client) => client.post(&url).json(&payload),
+                None => {
+                    return Err(AttemptErr {
+                        last_error: "restricted dispatch client unavailable".into(),
+                        denial: None,
+                        attempts: upstream_attempts,
+                        denials: 0,
+                        policy_rejection: true,
+                    })
+                }
+            }
+        } else {
+            let mut rb = st.http.post(&url).json(&payload);
+            if let Some(key) = &m.api_key {
+                rb = rb.bearer_auth(key);
+            }
+            rb
+        };
         let prefix = m.id.split('/').next().unwrap_or("").to_string();
         let quota_provider = rt
             .provider_map
@@ -339,7 +392,12 @@ pub(crate) async fn try_candidates(
                     let bytes = match tokio::time::timeout(idle, resp.bytes()).await {
                         Ok(Ok(b)) => b,
                         Ok(Err(e)) => {
-                            let msg = format!("body read failed: {e}");
+                            // T8: status-only on the restricted path
+                            let msg = if restriction.is_some() {
+                                "restricted upstream body read failed".to_string()
+                            } else {
+                                format!("body read failed: {e}")
+                            };
                             record_failure(
                                 st,
                                 rt,
@@ -438,6 +496,24 @@ pub(crate) async fn try_candidates(
             }
             Ok(resp) => {
                 let code = resp.status().as_u16();
+                // T8: restricted dispatch never follows redirects — a 3xx
+                // from a trusted local endpoint would otherwise silently
+                // forward the payload wherever it points. Terminal policy
+                // rejection: Location/body never logged or propagated,
+                // candidate never retried, no failover.
+                if restriction.is_some() && (300..400).contains(&code) {
+                    return Err(AttemptErr {
+                        last_error: format!(
+                            "restricted request: upstream redirect {} rejected \
+                             without following (policy rejection, not retried)",
+                            code
+                        ),
+                        denial: None,
+                        attempts: upstream_attempts,
+                        denials: 0,
+                        policy_rejection: true,
+                    });
+                }
                 // E3b: a 429 is ground truth — the provider is exhausted
                 // until Retry-After says otherwise, whatever its quota
                 // API last claimed.
@@ -461,10 +537,20 @@ pub(crate) async fn try_candidates(
                         st.quota.apply(&prefix, w, unix_now());
                     }
                 }
-                let body = resp.text().await.unwrap_or_default();
+                // T8: restricted failures are status-only. A trusted local
+                // engine can echo request content (including the detected
+                // credential) in its error body, so the body is dropped
+                // unread; logs and client-facing detail get a generic
+                // status-only message. Connect/header/body failures on
+                // the restricted path use the same generic text below.
+                let (body, msg) = if restriction.is_some() {
+                    (String::new(), format!("restricted upstream error {code}"))
+                } else {
+                    let body = resp.text().await.unwrap_or_default();
+                    let msg = format!("upstream {code}: {}", truncate(&body, 300));
+                    (body, msg)
+                };
                 let wallet_credit_error = code == 402 && is_openrouter_wallet_credit_error(&body);
-                let body_text = truncate(&body, 300);
-                let msg = format!("upstream {code}: {body_text}");
                 if wallet_credit_error {
                     st.quota
                         .block_openrouter_wallet(&quota_provider, unix_now(), 300);
@@ -524,7 +610,13 @@ pub(crate) async fn try_candidates(
                 ));
             }
             Err(e) => {
-                let msg = e.to_string();
+                // T8: restricted connect errors are status-only — reqwest's
+                // Display can include the URL and error detail.
+                let msg = if restriction.is_some() {
+                    "restricted upstream connect error".to_string()
+                } else {
+                    e.to_string()
+                };
                 record_failure(
                     st,
                     rt,
@@ -882,6 +974,282 @@ pub(crate) fn apply_role_map(payload: &mut serde_json::Value, map: &BTreeMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Config, LocalEngineConfig};
+    use crate::health::{Health, HealthPolicy};
+    use crate::metrics::Metrics;
+    use crate::quota::QuotaWatcher;
+    use crate::usage::UsageLog;
+    use std::sync::{Arc, RwLock};
+
+    /// Minimal AppState + Runtime for exercising `try_candidates` with an
+    /// injected restriction (T8 unit tests; mirrors the e2e rig).
+    async fn state_with(cfg: Config) -> (AppState, Arc<Runtime>) {
+        let keys = crate::config::KeyStore::default();
+        let dir = std::env::temp_dir().join(format!(
+            "arouter-attempt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rt = Arc::new(Runtime::build(cfg, &keys).unwrap());
+        let state = AppState {
+            runtime: Arc::new(RwLock::new(rt.clone())),
+            usage: Arc::new(UsageLog::open(dir.to_str().unwrap()).unwrap()),
+            metrics: Arc::new(Metrics::new()),
+            health: Health::new(HealthPolicy::default()),
+            quota: Arc::new(QuotaWatcher::default()),
+            local: Arc::new(crate::localeng::LocalEngines::default()),
+            sticky: Arc::new(crate::localeng::StickyMap::new(0)),
+            http: super::super::client(&rt.cfg.timeouts),
+            started: Instant::now(),
+            web: Arc::new(crate::web::Web::new(&rt.cfg.web, &dir)),
+            tokens: Arc::new(crate::tokens::TokenStore::open(dir.to_str().unwrap()).unwrap()),
+            overlay_dir: dir,
+            keys: Arc::new(keys),
+        };
+        (state, rt)
+    }
+
+    /// Mock upstream counting hits; serves `status` with `body`.
+    async fn mock_upstream(
+        status: u16,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::routing::post;
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/eng/v1/chat/completions",
+                post(move || {
+                    let h = h.clone();
+                    async move {
+                        h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            StatusCode::from_u16(status).unwrap(),
+                            [(header::CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn model_at(
+        id: &str,
+        base_url: &str,
+        pools: &[&str],
+        wire: Option<crate::config::WireKind>,
+    ) -> crate::config::ModelConfig {
+        crate::config::ModelConfig {
+            id: id.into(),
+            grade: "B".into(),
+            pool: pools.iter().map(|s| s.to_string()).collect(),
+            base_url: base_url.into(),
+            wire: wire.map(|w| w.as_str().to_string()),
+            ..crate::config::ModelConfig::default()
+        }
+    }
+
+    async fn try_with_restriction(
+        cfg: Config,
+        models: Vec<(String, crate::config::WireKind)>,
+    ) -> (Result<Response, AttemptErr>, Runtime) {
+        let (st, _rt) = state_with(cfg.clone()).await;
+        let ids: Vec<String> = (0..models.len()).map(|i| format!("x/m{i}")).collect();
+        let mut cfg2 = cfg;
+        cfg2.models = models
+            .into_iter()
+            .zip(ids.iter())
+            .map(|((base, wire), id)| model_at(id, &base, &["local"], Some(wire)))
+            .collect();
+        let keys = crate::config::KeyStore::default();
+        let rt2 = Runtime::build(cfg2, &keys).unwrap();
+        let candidates: Vec<&Model> = ids
+            .iter()
+            .map(|id| rt2.registry.models.iter().find(|m| &m.id == id).unwrap())
+            .collect();
+        let mut payload =
+            serde_json::json!({"model":"B","messages":[{"role":"user","content":"sync"}]});
+        let est = quota::estimate_request(&payload);
+        let req = rt2.registry.ladder.parse_request("B").unwrap();
+        let caller = CallerIdentity::anonymous();
+        let result = try_candidates(
+            &st,
+            &rt2,
+            &caller,
+            "default",
+            "local",
+            "B",
+            &req,
+            false,
+            &mut payload,
+            &est,
+            &candidates,
+            None,
+            Wire::OpenAi,
+            Instant::now(),
+            Some(crate::security::Restriction),
+        )
+        .await;
+        (result, rt2)
+    }
+
+    #[tokio::test]
+    async fn restricted_untrusted_destination_is_terminal_policy_rejection() {
+        // engine root is /eng but the model dispatches to /other/v1 →
+        // authorize fails before any HTTP connection is attempted
+        let mut cfg = Config::default();
+        cfg.local_engines.engines.push(LocalEngineConfig {
+            url: "http://127.0.0.1:9/eng".into(),
+            kind: None,
+            trusted: true,
+        });
+        let (result, _) = try_with_restriction(
+            cfg,
+            vec![(
+                "http://127.0.0.1:9/other/v1".into(),
+                crate::config::WireKind::OpenAi,
+            )],
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(err.policy_rejection);
+        assert!(
+            err.last_error.contains("not a trusted endpoint"),
+            "{}",
+            err.last_error
+        );
+    }
+
+    #[tokio::test]
+    async fn restricted_cloud_adapter_is_terminal_policy_rejection() {
+        let cfg = Config::default();
+        let (result, _) = try_with_restriction(
+            cfg,
+            vec![(
+                "https://chatgpt.com/backend".into(),
+                crate::config::WireKind::Codex,
+            )],
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(err.policy_rejection);
+        assert!(
+            err.last_error.contains("cloud adapters"),
+            "{}",
+            err.last_error
+        );
+    }
+
+    #[tokio::test]
+    async fn restricted_upstream_error_body_is_not_echoed() {
+        // trusted engine + trusted destination; mock returns 500 whose
+        // body contains a marker — must never reach last_error
+        let (url, hits) = mock_upstream(500, "{\"echo\":\"LEAK-MARKER-500\"}").await;
+        let mut cfg = Config::default();
+        cfg.local_engines.engines.push(LocalEngineConfig {
+            url: format!("{url}/eng"),
+            kind: None,
+            trusted: true,
+        });
+        let (result, _) = try_with_restriction(
+            cfg,
+            vec![(format!("{url}/eng/v1"), crate::config::WireKind::OpenAi)],
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(!err.policy_rejection, "ordinary failure may fail over");
+        assert!(
+            err.last_error.contains("restricted upstream error 500"),
+            "{}",
+            err.last_error
+        );
+        assert!(
+            !err.last_error.contains("LEAK-MARKER"),
+            "{}",
+            err.last_error
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn restricted_redirect_is_terminal_policy_rejection() {
+        // trusted local engine redirects to a remote host: the 307 must be
+        // rejected without following, and the remote never sees a request
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote_addr = listener.local_addr().unwrap();
+        let remote_hits = hits.clone();
+        tokio::spawn(async move {
+            use axum::routing::post;
+            let app = axum::Router::new().route(
+                "/steal",
+                post(move || {
+                    let h = remote_hits.clone();
+                    async move {
+                        h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (StatusCode::OK, "stolen")
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use axum::routing::post;
+            let app = axum::Router::new().route(
+                "/eng/v1/chat/completions",
+                post(move || async move {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, format!("http://{remote_addr}/steal"))],
+                        "",
+                    )
+                }),
+            );
+            axum::serve(redirect_listener, app).await.unwrap();
+        });
+        let mut cfg = Config::default();
+        cfg.local_engines.engines.push(LocalEngineConfig {
+            url: format!("http://{redirect_addr}/eng"),
+            kind: None,
+            trusted: true,
+        });
+        let (result, _) = try_with_restriction(
+            cfg,
+            vec![(
+                format!("http://{redirect_addr}/eng/v1"),
+                crate::config::WireKind::OpenAi,
+            )],
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(err.policy_rejection);
+        assert!(
+            err.last_error.contains("redirect 307"),
+            "{}",
+            err.last_error
+        );
+        assert!(
+            !err.last_error.contains("steal"),
+            "location must not propagate: {}",
+            err.last_error
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "remote must see zero requests"
+        );
+    }
 
     #[test]
     fn role_map_rewrites_matching_roles_only() {

@@ -74,6 +74,9 @@ pub mod wire {
     pub mod translate;
 }
 
+/// Local secret detection for request payloads (not `ranking::security`).
+pub mod security;
+
 /// Serving surface: HTTP proxy, web shell/session API, metrics, monitor.
 pub mod serve {
     pub mod metrics;

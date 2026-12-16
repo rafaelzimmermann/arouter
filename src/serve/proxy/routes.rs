@@ -876,6 +876,24 @@ async fn handle_chat(
     body: Bytes,
     wire: Wire,
 ) -> Response {
+    handle_chat_restricted(st, profile, pool, headers, body, wire, None).await
+}
+
+/// `forced_restriction` is a test seam for the T8 restricted branch:
+/// production call sites always pass `None` and the real two-stage
+/// exemption decision (stage 0 pre-echo, stage 1 whole-route locality)
+/// runs instead; unit tests inject a restriction to exercise dispatch
+/// enforcement directly.
+#[allow(clippy::too_many_arguments)]
+async fn handle_chat_restricted(
+    st: AppState,
+    profile: &str,
+    pool: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    wire: Wire,
+    forced_restriction: Option<crate::security::Restriction>,
+) -> Response {
     let t0 = Instant::now();
     let _in_flight = st.metrics.in_flight();
     // review F6: one snapshot for the whole request — reloads swap the
@@ -926,6 +944,83 @@ async fn handle_chat(
     let mut payload: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return wire_error(wire, 400, "invalid_json", format!("request body: {e}")),
+    };
+    // Inspect the original wire payload using this request's immutable
+    // config snapshot, before conversion, routing, tracing or forwarding.
+    // T9: scan duration and blocked reasons are recorded here — after the
+    // verdict is chosen, so a metrics failure can never change routing.
+    let scan_t0 = Instant::now();
+    let (inspected, verdict) =
+        match crate::security::worker::inspect(payload, rt.cfg.security.clone()).await {
+            Ok(result) => result,
+            Err(failure) => {
+                st.metrics
+                    .record_security_scan(scan_t0.elapsed().as_secs_f64());
+                // T9: admission saturation is transient (503); a deadline
+                // or worker failure is an inspection failure (400) — a
+                // pathological payload must never be reported as a
+                // retryable overload.
+                match failure {
+                    crate::security::worker::ScanFailure::Overloaded => {
+                        st.metrics.record_security_blocked("scan_overload");
+                        return crate::security::policy::overload_error(wire == Wire::Anthropic);
+                    }
+                    crate::security::worker::ScanFailure::Deadline => {
+                        st.metrics.record_security_blocked("inspection_incomplete");
+                        return crate::security::policy::incomplete_error(wire == Wire::Anthropic);
+                    }
+                }
+            }
+        };
+    if rt.cfg.security.enabled {
+        st.metrics
+            .record_security_scan(scan_t0.elapsed().as_secs_f64());
+    }
+    payload = inspected;
+    // T8/T10: two-stage gate. Stage 0 (here, before conversion, routing,
+    // tracing or forwarding — nothing payload-derived has been echoed
+    // yet): incomplete inspections and non-exemptable detections reject
+    // immediately. A detection can only be deferred toward the exemption
+    // decision when the request explicitly addressed the local pool, a
+    // trusted engine exists, block_local is off, and the model selector
+    // carries no credential of its own — the model string is echoed by
+    // routing errors (unknown grade/task/scope, exhaustion detail), so
+    // it is checked directly here, independent of where the scanner's
+    // FIRST hit landed (map order can put `messages` before `model`).
+    let detected_pending = if forced_restriction.is_some() {
+        // test seam: skip the (fail-closed) policy stages entirely
+        false
+    } else {
+        match &verdict {
+            crate::security::scanner::Verdict::Incomplete => {
+                st.metrics.record_security_blocked("inspection_incomplete");
+                return crate::security::policy::incomplete_error(wire == Wire::Anthropic);
+            }
+            crate::security::scanner::Verdict::Clean => false,
+            crate::security::scanner::Verdict::Detected { category, location } => {
+                let model_clean = payload
+                    .get("model")
+                    .map(|v| {
+                        crate::security::scanner::scan(
+                            v,
+                            &rt.cfg.security,
+                            crate::security::scanner::Limits::default(),
+                        ) == crate::security::scanner::Verdict::Clean
+                    })
+                    .unwrap_or(false);
+                let exemptable = pool == "local"
+                    && !rt.cfg.security.block_local
+                    && rt.cfg.local_engines.engines.iter().any(|e| e.trusted)
+                    && model_clean
+                    && location != "model";
+                if exemptable {
+                    true
+                } else {
+                    st.metrics.record_security_blocked(category.as_str());
+                    return crate::security::policy::secret_detected_error(wire == Wire::Anthropic);
+                }
+            }
+        }
     };
     // E7: anthropic-wire clients get translated in, translated back out;
     // routing/quota/budget/health all operate on the openai payload.
@@ -1103,6 +1198,79 @@ async fn handle_chat(
         }
     }
 
+    // Cross-pool fallback: groups carry their own configured fallback
+    // list (F13); the legacy grade surface stays explicit opt-in only
+    // (docs/routing.md §2) — the guard against surprise charges. Targets
+    // still pass their own budget preflight inside try_candidates.
+    // (Hoisted above the candidate walk so the T10 exemption decision
+    // can see the whole requested route, including fallback targets.)
+    let cross: Vec<crate::config::Pool> = match &group_sel {
+        Some((g, _)) => g.fallback.clone(),
+        None => reg
+            .profiles
+            .get(profile)
+            .map(|p| p.fallback.cross_pool.clone())
+            .unwrap_or_else(|| reg.base_fallback.cross_pool.clone())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| crate::config::Pool::parse(p))
+            .collect(),
+    };
+    // T10 stage 1: the deferred exemption decision. `explicitly_local`
+    // must describe the WHOLE requested route — every model selectable
+    // by it, not just the path pool: local-pool models (grade routes and
+    // pool-form groups), member-form group members, the direct model,
+    // and every cross-pool fallback target. A model with mixed pools
+    // (e.g. ["local","quota"]) makes the detection a hard reject (plan:
+    // "reject any request that permits remote routing, including
+    // automatic and mixed pools"); the surviving lifetime restriction
+    // then re-validates each actual dispatch anyway.
+    let restriction = if let Some(forced) = forced_restriction {
+        Some(forced)
+    } else if detected_pending {
+        let local_only =
+            |m: &crate::registry::Model| m.pools.iter().all(|p| *p == crate::config::Pool::Local);
+        let local_pool_models_all_local = reg
+            .models
+            .iter()
+            .filter(|m| m.pools.contains(&crate::config::Pool::Local))
+            .all(local_only);
+        let explicitly_local = pool == "local"
+            && task_entry.is_none()
+            && local_pool_models_all_local
+            && direct_model.is_none_or(local_only)
+            && group_sel.is_none_or(|(g, _)| match g.pool {
+                // pool-form groups select from their pool (local here)
+                Some(_) => true,
+                None => g
+                    .members
+                    .iter()
+                    .all(|(i, _)| reg.models.get(*i).map(local_only).unwrap_or(false)),
+            })
+            && cross.iter().all(|t| *t == crate::config::Pool::Local);
+        let trusted = rt.cfg.local_engines.engines.iter().any(|e| e.trusted);
+        match crate::security::policy::decide(&rt.cfg.security, &verdict, explicitly_local, trusted)
+        {
+            crate::security::policy::Decision::TrustedLocalOnly => {
+                Some(crate::security::Restriction)
+            }
+            crate::security::policy::Decision::RejectDetected => {
+                if let crate::security::scanner::Verdict::Detected { category, .. } = &verdict {
+                    st.metrics.record_security_blocked(category.as_str());
+                }
+                return crate::security::policy::secret_detected_error(wire == Wire::Anthropic);
+            }
+            // verdict is Detected here, so Allow/RejectIncomplete are
+            // unreachable; fail closed regardless.
+            _ => {
+                st.metrics.record_security_blocked("inspection_incomplete");
+                return crate::security::policy::incomplete_error(wire == Wire::Anthropic);
+            }
+        }
+    } else {
+        None
+    };
+
     // E3/E4: quota + context + budget aware candidate set
     // (docs/routing.md §1/§3). `pre` keeps every health-ok candidate (even
     // quota-exhausted) so the 429 can quote a reset-aware Retry-After.
@@ -1146,6 +1314,7 @@ async fn handle_chat(
             None,
             wire,
             t0,
+            restriction,
         )
         .await
         {
@@ -1154,22 +1323,22 @@ async fn handle_chat(
         }
     }
 
-    // Cross-pool fallback: groups carry their own configured fallback
-    // list (F13); the legacy grade surface stays explicit opt-in only
-    // (docs/routing.md §2) — the guard against surprise charges. Targets
-    // still pass their own budget preflight inside try_candidates.
-    let cross: Vec<crate::config::Pool> = match &group_sel {
-        Some((g, _)) => g.fallback.clone(),
-        None => reg
-            .profiles
-            .get(profile)
-            .map(|p| p.fallback.cross_pool.clone())
-            .unwrap_or_else(|| reg.base_fallback.cross_pool.clone())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|p| crate::config::Pool::parse(p))
-            .collect(),
-    };
+    // T8: a security policy rejection is terminal — never retried,
+    // never failed over, never cross-pool. Return the generic sanitized
+    // error immediately.
+    if final_err.as_ref().is_some_and(|e| e.policy_rejection) {
+        st.metrics.record_security_blocked("restricted_destination");
+        return wire_error(
+            wire,
+            403,
+            "restricted_destination",
+            "request is restricted to trusted local destinations and no \
+             further routing is permitted"
+                .into(),
+        );
+    }
+    // (cross was hoisted above the candidate walk for the T10 exemption
+    // decision; the fallback walk itself is unchanged.)
     let fallback_targets = cross.clone();
     for target in cross {
         if target.as_str() == pool {
@@ -1215,11 +1384,27 @@ async fn handle_chat(
             Some(pool),
             wire,
             t0,
+            restriction,
         )
         .await
         {
             Ok(r) => return r,
-            Err(e) => final_err = Some(e),
+            Err(e) => {
+                // T8: terminal inside the fallback loop too — a policy
+                // rejection during fallback stops all further targets.
+                if e.policy_rejection {
+                    st.metrics.record_security_blocked("restricted_destination");
+                    return wire_error(
+                        wire,
+                        403,
+                        "restricted_destination",
+                        "request is restricted to trusted local destinations and no \
+                         further routing is permitted"
+                            .into(),
+                    );
+                }
+                final_err = Some(e)
+            }
         }
     }
 
@@ -1435,6 +1620,113 @@ pub(crate) fn api_error_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Config, LocalEngineConfig, ModelConfig};
+    use crate::health::{Health, HealthPolicy};
+    use crate::metrics::Metrics;
+    use crate::quota::QuotaWatcher;
+    use crate::usage::UsageLog;
+    use std::sync::{Arc, RwLock};
+
+    async fn restricted_app_state(cfg: Config) -> AppState {
+        let keys = crate::config::KeyStore::default();
+        let dir = std::env::temp_dir().join(format!(
+            "arouter-routes-term-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rt = Arc::new(Runtime::build(cfg, &keys).unwrap());
+        AppState {
+            runtime: Arc::new(RwLock::new(rt)),
+            usage: Arc::new(UsageLog::open(dir.to_str().unwrap()).unwrap()),
+            metrics: Arc::new(Metrics::new()),
+            health: Health::new(HealthPolicy::default()),
+            quota: Arc::new(QuotaWatcher::default()),
+            local: Arc::new(crate::localeng::LocalEngines::default()),
+            sticky: Arc::new(crate::localeng::StickyMap::new(0)),
+            http: crate::serve::proxy::client(&crate::config::TimeoutsConfig::default()),
+            started: Instant::now(),
+            web: Arc::new(crate::web::Web::new(
+                &crate::config::WebConfig::default(),
+                &dir,
+            )),
+            tokens: Arc::new(crate::tokens::TokenStore::open(dir.to_str().unwrap()).unwrap()),
+            overlay_dir: dir,
+            keys: Arc::new(keys),
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_rejection_during_cross_pool_fallback_is_terminal() {
+        // Origin pool: a LOCAL model whose upstream fails with an ordinary
+        // 500 (so fallback is entered). Fallback target (ondemand): a model
+        // whose destination is NOT a trusted endpoint → policy rejection.
+        // Expected: sanitized 403 immediately; no remote request; no
+        // fallback candidate detail in the response.
+        use axum::routing::post;
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/eng/v1/chat/completions",
+                post(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        "{\"echo\":\"LEAK-MARKER-ROUTE\"}",
+                    )
+                }),
+            );
+            axum::serve(origin, app).await.unwrap();
+        });
+        let mut cfg = Config::default();
+        cfg.local_engines.engines.push(LocalEngineConfig {
+            url: format!("http://{origin_addr}/eng"),
+            kind: None,
+            trusted: true,
+        });
+        cfg.routing.fallback.cross_pool = Some(vec!["ondemand".into()]);
+        cfg.models = vec![
+            ModelConfig {
+                id: "x/local".into(),
+                grade: "B".into(),
+                pool: vec!["local".into()],
+                base_url: format!("http://{origin_addr}/eng/v1"),
+                ..ModelConfig::default()
+            },
+            ModelConfig {
+                id: "x/remote".into(),
+                grade: "C".into(),
+                pool: vec!["ondemand".into()],
+                base_url: "http://127.0.0.1:9/untrusted/v1".into(),
+                cost_in: 1.0,
+                cost_out: 1.0,
+                ..ModelConfig::default()
+            },
+        ];
+        let st = restricted_app_state(cfg).await;
+        let body = axum::body::Bytes::from(
+            "{\"model\":\"B\",\"messages\":[{\"role\":\"user\",\"content\":\"sync\"}]}".to_string(),
+        );
+        let resp = handle_chat_restricted(
+            st,
+            "default",
+            "local",
+            &HeaderMap::new(),
+            body,
+            Wire::OpenAi,
+            Some(crate::security::Restriction),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("restricted_destination"), "{text}");
+        assert!(!text.contains("LEAK-MARKER"), "{text}");
+        assert!(!text.contains("x/remote"), "{text}");
+    }
 
     #[test]
     fn bearer_extraction() {

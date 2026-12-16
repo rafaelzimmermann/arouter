@@ -255,6 +255,11 @@ pub struct Config {
     /// E10a web interface: static shell, sessions, first-access admin setup.
     #[serde(default)]
     pub web: WebConfig,
+    /// Secret detection for request payloads (docs/secret-detection-plan.md).
+    /// Inert until the scanner lands (task T6); parsing and validation are
+    /// authoritative from day one.
+    #[serde(default)]
+    pub security: SecurityConfig,
 }
 
 /// Offline ranking metadata, independent of serving route configuration.
@@ -489,13 +494,19 @@ pub struct LocalEnginesConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LocalEngineConfig {
     /// Engine root, e.g. `http://127.0.0.1:11434` (no `/v1`).
     pub url: String,
     /// `ollama` | `llamacpp` | `auto` (default: auto — probe `/api/ps`,
     /// fall back to `/slots`).
     pub kind: Option<String>,
+    /// T7 trust rule: marks this engine as a trusted destination for
+    /// requests that contain detected credentials. Requires a loopback
+    /// url (validation rejects non-loopback `trusted = true`), direct
+    /// local inference, no remote bridge, and no redirects. The `local`
+    /// pool name alone confers no trust; default is false.
+    pub trusted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -528,6 +539,106 @@ impl QuotaWatcherConfig {
             .clone()
             .unwrap_or_else(|| "aitop --json".into())
     }
+}
+
+/// `[security]` — local secret detection for request payloads
+/// (docs/secret-detection-plan.md §Proposed defaults). Every detection
+/// category defaults on except entropy, which stays off to avoid false
+/// positives on hashes, UUIDs and encoded data. Unknown keys are
+/// rejected so typos fail closed at load, not silently at scan time.
+/// `enabled` is the master switch: `false` skips scanning entirely and
+/// overrides every other flag (they are kept so operators can disable
+/// scanning temporarily without losing policy settings —
+/// `block_local = true` with `enabled = false` is therefore legal and
+/// inert).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityConfig {
+    /// Master switch. `false` skips scanning entirely (inert, no blocks).
+    pub enabled: bool,
+    /// Reject matches even for trusted local destinations (T7: engines
+    /// marked `trusted = true` under `[[local_engines.engines]]`).
+    pub block_local: bool,
+    /// OpenAI / Anthropic / Gemini key formats.
+    pub detect_api_keys: bool,
+    /// Populated password fields, environment assignments.
+    pub detect_passwords: bool,
+    /// PEM and OpenSSH private key markers.
+    pub detect_private_keys: bool,
+    /// GitHub, GitLab, Slack token formats.
+    pub detect_tokens: bool,
+    /// Credentials embedded in database URIs.
+    pub detect_connection_strings: bool,
+    /// Off by default: unlabelled high-entropy strings overmatch hashes,
+    /// UUIDs and encoded data.
+    pub detect_high_entropy: bool,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            block_local: false,
+            detect_api_keys: true,
+            detect_passwords: true,
+            detect_private_keys: true,
+            detect_tokens: true,
+            detect_connection_strings: true,
+            detect_high_entropy: false,
+        }
+    }
+}
+
+/// T7 trust rule, shared with the destination enforcement (task T8):
+/// parse the engine url exactly the way the HTTP client will
+/// (`reqwest::Url` — same url crate reqwest dispatches with), then
+/// require http(s), a loopback host, and no userinfo. Returns the
+/// normalized host when the url is a loopback destination; otherwise an
+/// `Err(reason)` that never echoes userinfo, path, or query. `localhost`
+/// is pinned as the only accepted domain form.
+pub(crate) fn loopback_host(raw: &str) -> Result<String, String> {
+    let u = reqwest::Url::parse(raw).map_err(|e| format!("not a valid url ({e})"))?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err(format!("scheme {:?} is not http(s)", u.scheme()));
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("url must not contain userinfo (user:password@)".into());
+    }
+    let Some(host) = u.host_str() else {
+        return Err("url has no host".into());
+    };
+    // host_str serializes IPv6 with brackets; strip for IpAddr parsing
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok("localhost".into());
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => Ok(host.to_string()),
+        Ok(_) => Err("host is not a loopback address".into()),
+        Err(_) => Err(
+            "host is not a loopback address (only localhost or a loopback IP is accepted)".into(),
+        ),
+    }
+}
+
+/// Consistency contract for `[[local_engines.engines]]`: `localhost` is
+/// accepted in `loopback_host` as a benign loopback synonym, but
+/// restricted-request dispatch (`security::destination`) additionally
+/// requires a literal loopback IP and no query/fragment. When
+/// `trusted = true`, validation rejects `localhost` upfront so a config
+/// that passes never fails silently at request time; untrusted engines
+/// may use it freely.
+pub(crate) fn is_strict_trusted_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|u| {
+        u.host_str().is_some_and(|host| {
+            let host = host.trim_matches(|c| c == '[' || c == ']');
+            host != "localhost"
+                && host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }) && u.query().is_none()
+            && u.fragment().is_none()
+    })
 }
 
 /// E3b: per-provider manual quota windows (for providers with no quota
@@ -1130,6 +1241,29 @@ impl Config {
         }
         self.timeouts.validate()?;
         self.ranking.validate(&self.models)?;
+        // T7: trust is explicit and loopback-only — a `trusted` engine on
+        // a LAN address or hostname would silently widen the boundary
+        // secret-detected requests may be confined to, so fail at load.
+        // The error reports the engine index and a reason that never
+        // echoes the raw url: engine urls can carry userinfo or query
+        // tokens, and those must not end up in load diagnostics.
+        for (i, e) in self.local_engines.engines.iter().enumerate() {
+            if e.trusted {
+                if let Err(reason) = loopback_host(&e.url) {
+                    return Err(format!(
+                        "local_engines.engines[{i}]: trusted = true requires an http(s) \
+                         loopback url without userinfo — {reason}"
+                    ));
+                }
+                if !is_strict_trusted_url(&e.url) {
+                    return Err(format!(
+                        "local_engines.engines[{i}]: trusted = true requires a literal \
+                         loopback IP (not localhost) and no query or fragment, so \
+                         trusted dispatch eligibility matches this validation"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1769,5 +1903,176 @@ grades = { "y/super" = "Z9" }"#)
         ))
         .unwrap();
         assert!(cfg.validate().unwrap_err().contains("duplicate group id"));
+    }
+
+    // ── T1: [security] config plumbing (secret-detection-plan) ──
+
+    #[test]
+    fn security_defaults_match_the_plan() {
+        let s = SecurityConfig::default();
+        assert!(s.enabled);
+        assert!(!s.block_local);
+        assert!(s.detect_api_keys);
+        assert!(s.detect_passwords);
+        assert!(s.detect_private_keys);
+        assert!(s.detect_tokens);
+        assert!(s.detect_connection_strings);
+        assert!(!s.detect_high_entropy);
+        // missing [security] section in a full config → defaults
+        let mut c = Config::default();
+        c.models = vec![model("x/m", "B", &["quota"])];
+        assert_eq!(c.security, SecurityConfig::default());
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn security_rejects_unknown_fields() {
+        // typos fail closed at load, not silently at scan time
+        let err = toml::from_str::<SecurityConfig>("enabled = true\nentropy = true")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn security_parses_overrides() {
+        let s: SecurityConfig =
+            toml::from_str("enabled = false\nblock_local = true\ndetect_api_keys = false").unwrap();
+        assert!(!s.enabled);
+        assert!(s.block_local);
+        assert!(!s.detect_api_keys);
+        assert!(s.detect_passwords); // untouched fields keep defaults
+    }
+
+    #[test]
+    fn trusted_engine_requires_loopback() {
+        let mut c = Config::default();
+        c.models = vec![model("x/m", "B", &["quota"])];
+        // default engine is untrusted — any url is fine
+        c.local_engines.engines = vec![LocalEngineConfig {
+            url: "http://192.168.1.5:11434".into(),
+            kind: None,
+            trusted: false,
+        }];
+        c.validate().unwrap();
+        // trusted + non-loopback (or non-url) → rejected by index+reason
+        for url in [
+            "http://192.168.1.5:11434",
+            "http://engines.lan:11434",
+            "http://[2001:db8::1]:8080",
+            "http://user@10.0.0.9:11434", // userinfo rejected outright
+            "127.0.0.1:11434",            // no scheme
+            "ftp://127.0.0.1:11434",      // wrong scheme
+            "http://127.0.0.1:99999",     // invalid port
+            "http://127.0.0.1.evil.com",  // lookalike domain
+        ] {
+            c.local_engines.engines = vec![LocalEngineConfig {
+                url: url.into(),
+                kind: None,
+                trusted: true,
+            }];
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains("local_engines.engines[0]"), "{url}: {err}");
+            assert!(err.contains("loopback"), "{url}: {err}");
+        }
+        // trusted + loopback → ok (userinfo was the only trusted
+        // localhost form now rejected — see the leak test below)
+        for url in [
+            "http://127.0.0.1:11434",
+            "http://[::1]:8080",
+            "https://127.0.0.1",
+        ] {
+            c.local_engines.engines = vec![LocalEngineConfig {
+                url: url.into(),
+                kind: None,
+                trusted: true,
+            }];
+            c.validate().unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+        // strict eligibility: localhost, query and fragment are rejected
+        // at load so a passing config never fails dispatch silently
+        for url in [
+            "http://localhost:11434",
+            "http://127.0.0.1:11434?relay=remote",
+            "http://127.0.0.1:11434#fragment",
+        ] {
+            c.local_engines.engines = vec![LocalEngineConfig {
+                url: url.into(),
+                kind: None,
+                trusted: true,
+            }];
+            assert!(c.validate().is_err(), "{url} must be rejected");
+        }
+    }
+
+    #[test]
+    fn trusted_engine_error_never_echoes_the_url() {
+        // engine urls can carry userinfo or query tokens; the load error
+        // must report index + reason only, never the raw url
+        let mut c = Config::default();
+        c.models = vec![model("x/m", "B", &["quota"])];
+        c.local_engines.engines = vec![
+            LocalEngineConfig {
+                url: "http://other:8080".into(),
+                kind: None,
+                trusted: false,
+            },
+            LocalEngineConfig {
+                url: "http://sk-live-SECRETKEY@evil.example:11434/base?token=abc123".into(),
+                kind: None,
+                trusted: true,
+            },
+        ];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("local_engines.engines[1]"), "{err}");
+        for leaked in ["SECRETKEY", "token=abc123", "evil.example", "sk-live"] {
+            assert!(!err.contains(leaked), "leaked {leaked:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn loopback_host_parsing() {
+        for raw in [
+            "http://127.0.0.1:11434",
+            "http://127.42.0.9:1",
+            "http://localhost:11434",
+            "http://localhost",
+            "http://LOCALHOST:80",
+            "http://[::1]:8080",
+            "http://[::1]",
+            "https://127.0.0.1",
+        ] {
+            assert!(loopback_host(raw).is_ok(), "{raw}");
+        }
+        for raw in [
+            "http://10.0.0.1:11434",
+            "http://192.168.1.5",
+            "http://example.com",
+            "http://[2001:db8::1]:80",
+            "http://127.0.0.1.evil.com",
+            "http://1270.0.1:1",
+            "http://user:pass@127.0.0.1:11434", // credentials in userinfo
+            "http://user@localhost",            // userinfo, loopback host
+            "127.0.0.1:11434",                  // no scheme
+            "ftp://127.0.0.1:11434",            // unsupported scheme
+            "http://127.0.0.1:99999",           // invalid port
+            "not a url at all",
+            "",
+        ] {
+            assert!(loopback_host(raw).is_err(), "{raw}");
+        }
+        // reasons never echo userinfo/query from the raw url
+        for raw in [
+            "http://sk-live-SECRET@10.0.0.9:11434?token=abc",
+            "ftp://127.0.0.1?key=zzz",
+        ] {
+            let reason = loopback_host(raw).unwrap_err();
+            for leaked in ["SECRET", "token=abc", "key=zzz"] {
+                assert!(
+                    !reason.contains(leaked),
+                    "{raw} leaked {leaked:?}: {reason}"
+                );
+            }
+        }
     }
 }
