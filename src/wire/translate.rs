@@ -137,6 +137,7 @@ fn message_variants(role: &str, content: Option<&Value>) -> Result<Vec<Value>, S
         Some(Value::String(s)) => Ok(vec![json!({"role": role, "content": s})]),
         Some(Value::Array(blocks)) => {
             let mut text: Vec<String> = Vec::new();
+            let mut thinking: Vec<String> = Vec::new();
             let mut parts: Vec<Value> = Vec::new(); // openai content-array parts
             let mut tool_calls: Vec<Value> = Vec::new();
             let mut tool_results: Vec<Value> = Vec::new();
@@ -177,26 +178,36 @@ fn message_variants(role: &str, content: Option<&Value>) -> Result<Vec<Value>, S
                             "content": tool_result_content(b.get("content")),
                         }));
                     }
-                    "thinking"
-                    | "redacted_thinking"
-                    | "server_tool_use"
-                    | "web_search_tool_result" => {} // upstream-internal; drop
+                    "thinking" => {
+                        if let Some(t) = b.get("thinking").and_then(|t| t.as_str()) {
+                            if !t.is_empty() {
+                                thinking.push(t.to_string());
+                            }
+                        }
+                    }
+                    "redacted_thinking" | "server_tool_use" | "web_search_tool_result" => {} // upstream-internal; drop
                     _ => {}
                 }
             }
             if !tool_calls.is_empty() {
                 // assistant turn with tool calls: content is the text (or
-                // null when the model called without preamble)
+                // null when the model called without preamble); preserve any
+                // Anthropic `thinking` blocks as `reasoning_content` for
+                // thinking-mode upstreams (e.g. DeepSeek).
                 let content = if text.is_empty() {
                     Value::Null
                 } else {
                     Value::String(text.join("\n"))
                 };
-                return Ok(vec![json!({
+                let mut msg = json!({
                     "role": "assistant",
                     "content": content,
                     "tool_calls": tool_calls,
-                })]);
+                });
+                if !thinking.is_empty() {
+                    msg["reasoning_content"] = Value::String(thinking.join("\n\n"));
+                }
+                return Ok(vec![msg]);
             }
             let mut out: Vec<Value> = Vec::new();
             // tool results answer the previous assistant tool_calls turn;
@@ -859,8 +870,31 @@ mod tests {
         let out = anthropic_to_openai(&req).unwrap();
         let msgs = out["messages"].as_array().unwrap();
         assert_eq!(msgs[1]["content"], Value::Null);
+        assert!(msgs[1].get("reasoning_content").is_none());
         assert_eq!(msgs[1]["tool_calls"][0]["function"]["arguments"], "{}");
         assert_eq!(msgs[2]["role"], "tool");
+    }
+
+    #[test]
+    fn thinking_blocks_on_assistant_tool_turn_roundtrip_as_reasoning_content() {
+        let req = json!({
+            "model": "A", "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": "run git log"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "inspecting recent commits", "signature": "arouter"},
+                    {"type": "tool_use", "id": "t1", "name": "bash", "input": {"cmd": "git log -n 1"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "commit f2283fb"}
+                ]}
+            ]
+        });
+        let out = anthropic_to_openai(&req).unwrap();
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["reasoning_content"], "inspecting recent commits");
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], "t1");
     }
 
     #[test]

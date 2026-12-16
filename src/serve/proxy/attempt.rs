@@ -205,6 +205,7 @@ pub(crate) async fn try_candidates(
             payload["messages"] = orig.clone();
         }
         apply_role_map(payload, &m.role_map);
+        normalize_reasoning_history(payload, m);
         payload["model"] = serde_json::Value::String(m.upstream_name.clone());
         // T8: restricted requests must not reach cloud adapters — their
         // destinations are remote by construction. Terminal, sanitized,
@@ -602,6 +603,16 @@ pub(crate) async fn try_candidates(
                     err.attempts += 1;
                     continue;
                 }
+                tracing::warn!(
+                    model = m.id,
+                    requested = %raw_model,
+                    pool,
+                    profile,
+                    caller = %caller.name,
+                    http_status = code,
+                    detail = %msg,
+                    "upstream error returned without failover"
+                );
                 return Ok(wire_error(
                     wire,
                     code,
@@ -971,6 +982,85 @@ pub(crate) fn apply_role_map(payload: &mut serde_json::Value, map: &BTreeMap<Str
     }
 }
 
+fn is_deepseek_host(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h == "deepseek.com" || h.ends_with(".deepseek.com"))
+        })
+        .unwrap_or(false)
+}
+
+fn is_strict_openai_host(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h == "api.openai.com"))
+        .unwrap_or(false)
+}
+
+/// Normalize `reasoning_content` across multi-provider tool-call histories:
+/// - DeepSeek thinking-mode endpoints reject `assistant` messages containing
+///   `tool_calls` (or trailing `assistant` turns after the latest `user`
+///   message) when `reasoning_content` is omitted or null — which occurs
+///   whenever an earlier turn ran on another provider or a client stripped
+///   non-OpenAI fields. Backfill from `reasoning` when present, else `""`.
+/// - Direct `api.openai.com` Chat Completions rejects unknown message fields,
+///   so strip `reasoning_content` there when dispatching on the OpenAI wire.
+pub(crate) fn normalize_reasoning_history(payload: &mut serde_json::Value, m: &Model) {
+    let needs_deepseek_backfill = is_deepseek_host(&m.base_url)
+        || (m
+            .capabilities
+            .contains(crate::capabilities::Capabilities::REASONING)
+            && m.upstream_name.to_ascii_lowercase().contains("deepseek"));
+    let strip_for_openai = m.wire == WireKind::OpenAi && is_strict_openai_host(&m.base_url);
+    if !needs_deepseek_backfill && !strip_for_openai {
+        return;
+    }
+    let Some(msgs) = payload.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    if strip_for_openai {
+        for msg in msgs.iter_mut() {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.remove("reasoning_content");
+            }
+        }
+        return;
+    }
+    let last_user_idx = msgs
+        .iter()
+        .rposition(|msg| msg.get("role").and_then(|r| r.as_str()) == Some("user"));
+    for (idx, msg) in msgs.iter_mut().enumerate() {
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
+        };
+        if obj.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        let has_tool_calls = obj
+            .get("tool_calls")
+            .and_then(|tc| tc.as_array())
+            .is_some_and(|arr| !arr.is_empty());
+        let after_last_user = last_user_idx.is_none_or(|u| idx > u);
+        if !has_tool_calls && !after_last_user {
+            continue;
+        }
+        let already_string = obj.get("reasoning_content").is_some_and(|v| v.is_string());
+        if !already_string {
+            let fallback = obj
+                .get("reasoning")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            obj.insert(
+                "reasoning_content".into(),
+                serde_json::Value::String(fallback),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1314,5 +1404,71 @@ mod tests {
         let t = "açãoaçãoação";
         let out = truncate(t, 5);
         assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn deepseek_reasoning_history_backfills_tool_calls_and_strips_for_openai() {
+        let mut cfg = Config::default();
+        let mut ds = model_at(
+            "deepseek/deepseek-flash",
+            "https://api.deepseek.com/v1",
+            &["ondemand"],
+            Some(WireKind::OpenAi),
+        );
+        ds.capabilities = vec!["vision".into(), "reasoning".into()];
+        let oa = model_at(
+            "openai/gpt-5",
+            "https://api.openai.com/v1",
+            &["ondemand"],
+            Some(WireKind::OpenAi),
+        );
+        let local = model_at(
+            "strata/qwen3.8",
+            "http://127.0.0.1:8081/v1",
+            &["local"],
+            Some(WireKind::OpenAi),
+        );
+        cfg.models = vec![ds, oa, local];
+        let rt = Runtime::build(cfg, &crate::config::KeyStore::default()).unwrap();
+        let ds_model = &rt.registry.models[0];
+        let oa_model = &rt.registry.models[1];
+        let local_model = &rt.registry.models[2];
+
+        let base = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "sh", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "assistant", "content": "done"},
+                {"role": "user", "content": "turn 2"},
+                {"role": "assistant", "content": null, "reasoning": "from-strata", "reasoning_content": null, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "sh", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c2", "content": "git log"},
+                {"role": "assistant", "content": null, "reasoning_content": "kept", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "sh", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c3", "content": "ok2"}
+            ]
+        });
+
+        // Non-DeepSeek local upstream stays untouched.
+        let mut local_payload = base.clone();
+        normalize_reasoning_history(&mut local_payload, local_model);
+        assert_eq!(local_payload, base);
+
+        // DeepSeek backfills missing (`""`), promotes `reasoning` when `reasoning_content` is null,
+        // preserves existing string `reasoning_content`, and leaves plain prior assistant turns untouched.
+        let mut ds_payload = base.clone();
+        normalize_reasoning_history(&mut ds_payload, ds_model);
+        assert_eq!(ds_payload["messages"][1]["reasoning_content"], "");
+        assert!(ds_payload["messages"][3].get("reasoning_content").is_none());
+        assert_eq!(
+            ds_payload["messages"][5]["reasoning_content"],
+            "from-strata"
+        );
+        assert_eq!(ds_payload["messages"][7]["reasoning_content"], "kept");
+
+        // Direct api.openai.com strips `reasoning_content` so strict OpenAI schemas do not 400.
+        normalize_reasoning_history(&mut ds_payload, oa_model);
+        for m in ds_payload["messages"].as_array().unwrap() {
+            assert!(m.get("reasoning_content").is_none());
+        }
     }
 }
