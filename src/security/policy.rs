@@ -41,20 +41,21 @@ pub fn decide(
 const GUIDANCE: &str = "Request blocked because it contains a potential credential. Remove or redact the credential and try again.";
 
 /// Dedicated schema leaves existing wire_error behavior unchanged. Location
-/// is deliberately omitted: it is optional and cannot leak raw field names.
-pub fn secret_detected_body(anthropic: bool, matched_text: &str) -> Value {
-    let message = format!("{GUIDANCE} Matched text: {matched_text}");
+/// and matched text are deliberately omitted: the error body is
+/// client-facing and must never echo any part of a credential (the exact
+/// match is available on the verdict for gated `--debug` diagnostics).
+pub fn secret_detected_body(anthropic: bool) -> Value {
     if anthropic {
-        json!({"type":"error", "error":{"type":"invalid_request_error", "message":message}})
+        json!({"type":"error", "error":{"type":"invalid_request_error", "message":GUIDANCE}})
     } else {
-        json!({"error":{"type":"secret_detected", "code":"secret_detected", "message":message, "param":null}})
+        json!({"error":{"type":"secret_detected", "code":"secret_detected", "message":GUIDANCE, "param":null}})
     }
 }
 
-pub fn secret_detected_error(anthropic: bool, matched_text: &str) -> Response {
+pub fn secret_detected_error(anthropic: bool) -> Response {
     (
         StatusCode::BAD_REQUEST,
-        Json(secret_detected_body(anthropic, matched_text)),
+        Json(secret_detected_body(anthropic)),
     )
         .into_response()
 }
@@ -90,6 +91,7 @@ mod tests {
         let match_ = Verdict::Detected {
             category: Category::ApiKey,
             location: "messages[0].content".into(),
+            matched_text: "sk-proj-synthetic".into(),
         };
         for block_local in [false, true] {
             let cfg = SecurityConfig {

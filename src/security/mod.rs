@@ -4,8 +4,9 @@
 //! Not to be confused with `ranking::security`, which is task-route
 //! ranking evidence and unrelated to payload scanning.
 //!
-//! - `patterns` (T2) — text-level credential detectors; returns only a
-//!   rule category, never matched text.
+//! - `patterns` (T2) — text-level credential detectors; returns the
+//!   rule category and the exact matched secret value (for redaction
+//!   and gated diagnostics, never for client-facing output).
 
 pub mod destination;
 pub mod patterns;

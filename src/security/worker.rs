@@ -1,5 +1,5 @@
 //! Process-wide bounded scan workers, independent of config reloads.
-use super::scanner::{scan, Limits, Verdict};
+use super::scanner::{self, Limits, Verdict};
 use crate::config::SecurityConfig;
 use serde_json::Value;
 use std::{
@@ -47,7 +47,16 @@ pub async fn inspect_with_deadline(
         .map_err(|_| ScanFailure::Overloaded)?;
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let verdict = scan(&payload, &cfg, Limits::default());
+        let mut payload = payload;
+        // `redact` sanitizes the payload in place (every match replaced
+        // with [REDACTED]) and reports what was redacted; `block` only
+        // produces a verdict and leaves the payload untouched. Either
+        // way the verdict decides policy downstream.
+        let verdict = if cfg.strategy.is_redact() {
+            scanner::redact(&mut payload, &cfg, Limits::default())
+        } else {
+            scanner::scan(&payload, &cfg, Limits::default())
+        };
         (payload, verdict)
     });
     tokio::time::timeout(deadline, job)

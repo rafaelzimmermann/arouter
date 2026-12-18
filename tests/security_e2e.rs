@@ -5,7 +5,7 @@
 //! upstreams. Every blocked case asserts ZERO remote requests; no
 //! synthetic credential may appear in any response, error body or metric.
 
-use arouter::config::{Config, KeyStore, LocalEngineConfig, ModelConfig, ProfileConfig};
+use arouter::config::{Config, KeyStore, LocalEngineConfig, ModelConfig, ProfileConfig, Strategy};
 use arouter::health::{Health, HealthPolicy};
 use arouter::metrics::Metrics;
 use arouter::proxy;
@@ -143,7 +143,7 @@ fn clean_body() -> String {
     "{\"model\":\"B\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}".into()
 }
 
-// ─────────────────────────── blocked cases: zero remote requests ───────────────────────────
+// ─────────────── blocked cases (strategy = "block"): zero remote requests ───────────────
 
 #[tokio::test]
 async fn blocked_requests_never_reach_any_upstream_across_routes() {
@@ -157,6 +157,7 @@ async fn blocked_requests_never_reach_any_upstream_across_routes() {
     ] {
         let (base, hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
         let mut cfg = Config::default();
+        cfg.security.strategy = Strategy::Block;
         cfg.models = vec![model(
             "x/m",
             "B",
@@ -179,6 +180,7 @@ async fn blocked_streaming_requests_fail_before_the_stream_starts() {
     for (path, wire_openai) in [("/v1/chat/completions", true), ("/v1/messages", false)] {
         let (base, hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
         let mut cfg = Config::default();
+        cfg.security.strategy = Strategy::Block;
         cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
         let t = test_app(cfg);
         let stream_body = format!(
@@ -198,6 +200,7 @@ async fn blocked_streaming_requests_fail_before_the_stream_starts() {
 async fn exact_envelopes_and_no_leakage_for_both_wires() {
     let (base, _hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
     let t = test_app(cfg);
     // OpenAI wire
@@ -231,12 +234,120 @@ async fn exact_envelopes_and_no_leakage_for_both_wires() {
     assert!(!body.contains(SYNTHETIC_KEY));
 }
 
+// ─────────────────────────── redaction cases (default strategy) ───────────────────────────
+
+/// Mock upstream that captures every request body, so redaction tests
+/// can assert exactly what left the process.
+async fn capturing_upstream() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let b = bodies.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |req: axum::extract::Request| {
+                let b = b.clone();
+                async move {
+                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    b.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&bytes).into());
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        (StatusCode::OK, JSON_BODY),
+                    )
+                }
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), bodies)
+}
+
+#[tokio::test]
+async fn redacted_requests_reach_the_upstream_sanitized() {
+    // default strategy (redact): the request is forwarded with the
+    // credential replaced by [REDACTED]; the rest of the message and the
+    // response flow are untouched
+    for (path, wire_openai) in [("/v1/chat/completions", true), ("/v1/messages", false)] {
+        let (base, bodies) = capturing_upstream().await;
+        let mut cfg = Config::default();
+        cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
+        let t = test_app(cfg);
+        let resp = post_json(&t.app, path, detected_body()).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let body = body_string(resp).await;
+        assert!(!body.contains(SYNTHETIC_KEY), "{path}: {body}");
+        let sent = bodies.lock().unwrap();
+        assert_eq!(sent.len(), 1, "{path}");
+        assert!(sent[0].contains("[REDACTED]"), "{path}: {}", sent[0]);
+        assert!(!sent[0].contains(SYNTHETIC_KEY), "{path}: {}", sent[0]);
+        // the redaction placeholder never carries the wire's shape onward
+        let _ = wire_openai;
+    }
+}
+
+#[tokio::test]
+async fn redaction_strips_multiple_secrets_and_keeps_clean_messages() {
+    let (base, bodies) = capturing_upstream().await;
+    let mut cfg = Config::default();
+    cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
+    let t = test_app(cfg);
+    let other = "ghp_0123456789abcdef0123456789abcdef0123";
+    let body = serde_json::json!({
+        "model": "B",
+        "messages": [
+            {"role": "user", "content": format!("my key is {SYNTHETIC_KEY} please rotate")},
+            {"role": "assistant", "content": "acknowledged"},
+            {"role": "user", "content": format!("also {other} and again {SYNTHETIC_KEY}")}
+        ]
+    });
+    let resp = post_json(&t.app, "/v1/chat/completions", body.to_string()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sent = bodies.lock().unwrap();
+    let forwarded: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(
+        forwarded["messages"][0]["content"],
+        serde_json::json!("my key is [REDACTED] please rotate")
+    );
+    assert_eq!(forwarded["messages"][1]["content"], "acknowledged");
+    assert_eq!(
+        forwarded["messages"][2]["content"],
+        serde_json::json!("also [REDACTED] and again [REDACTED]")
+    );
+    assert!(!sent[0].contains(SYNTHETIC_KEY));
+    assert!(!sent[0].contains(other));
+}
+
+#[tokio::test]
+async fn redacted_metric_records_fixed_reasons_without_leakage() {
+    let (base, _hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
+    let mut cfg = Config::default();
+    cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
+    let t = test_app(cfg);
+    let _ = post_json(&t.app, "/v1/chat/completions", detected_body()).await;
+    let _ = post_json(
+        &t.app,
+        "/v1/chat/completions",
+        "{\"model\":\"B\",\"messages\":[{\"role\":\"user\",\"content\":\"DB_PASSWORD=synthetic\"}]}".into(),
+    )
+    .await;
+    let rendered = t.metrics.render();
+    assert!(rendered.contains("arouter_security_redacted_total{reason=\"api_key\"} 1"));
+    assert!(rendered.contains("arouter_security_redacted_total{reason=\"password\"} 1"));
+    assert!(!rendered.contains("arouter_security_blocked_total{reason=\"api_key\"}"));
+    assert!(!rendered.contains(SYNTHETIC_KEY));
+    assert!(!rendered.contains("synthetic"));
+}
+
 // ─────────────────────────── rule coverage through the router ───────────────────────────
 
 #[tokio::test]
 async fn rule_coverage_nested_earlier_and_beside_placeholder() {
     let (base, hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
     let t = test_app(cfg);
     let cases: Vec<(&str, String)> = vec![
@@ -286,10 +397,14 @@ async fn clean_placeholder_and_question_requests_reach_the_provider() {
     assert_eq!(hits.load(Ordering::SeqCst), 4);
 }
 
-// ─────────────────────────── local trust matrix ───────────────────────────
+// ─────────────────────────── local trust matrix (block strategy) ───────────────────────────
 
 fn local_cfg(base: &str, trusted_engine: Option<&str>) -> Config {
     let mut cfg = Config::default();
+    // the entire trusted-local exemption surface only exists under the
+    // block strategy: redaction forwards the sanitized payload without
+    // restricting the destination
+    cfg.security.strategy = Strategy::Block;
     cfg.models = vec![model("x/m", "B", &["local"], &format!("{base}/eng/v1"))];
     if let Some(engine_root) = trusted_engine {
         cfg.local_engines.engines.push(LocalEngineConfig {
@@ -347,6 +462,7 @@ async fn untrusted_local_destination_is_terminal_403() {
     let (trusted_base, trusted_hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let (bridge_base, bridge_hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.local_engines.engines.push(LocalEngineConfig {
         url: format!("{trusted_base}/eng"),
         kind: None,
@@ -394,6 +510,7 @@ async fn local_failure_with_remote_fallback_is_terminal_403() {
         mock_upstream(StatusCode::INTERNAL_SERVER_ERROR, "{\"echo\":\"LEAK-E2E\"}").await;
     let (bridge_base, bridge_hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.local_engines.engines.push(LocalEngineConfig {
         url: format!("{trusted_base}/eng"),
         kind: None,
@@ -468,6 +585,7 @@ async fn redirect_case(code: StatusCode) {
         axum::serve(listener, app).await.unwrap();
     });
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.local_engines.engines.push(LocalEngineConfig {
         url: format!("http://{addr}/eng"),
         kind: None,
@@ -543,6 +661,7 @@ async fn incomplete_inspection_blocks_without_remote_requests() {
 async fn blocked_metric_records_fixed_reasons_without_leakage() {
     let (base, _hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
     let t = test_app(cfg);
     let _ = post_json(&t.app, "/v1/chat/completions", detected_body()).await;
@@ -590,6 +709,7 @@ async fn mixed_pool_model_blocks_the_exemption() {
     // entry even with a trusted engine
     let (base, hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.local_engines.engines.push(LocalEngineConfig {
         url: format!("{base}/eng"),
         kind: None,
@@ -615,6 +735,7 @@ async fn restricted_failover_between_trusted_local_candidates_is_allowed() {
         mock_upstream(StatusCode::INTERNAL_SERVER_ERROR, "{\"e\":\"f\"}").await;
     let (second_base, second_hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.local_engines.engines = vec![
         LocalEngineConfig {
             url: format!("{first_base}/eng"),
@@ -644,6 +765,7 @@ async fn restricted_failover_between_trusted_local_candidates_is_allowed() {
 async fn every_detection_category_blocks_with_zero_remote_requests() {
     let (base, hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
     let t = test_app(cfg);
     let cases = [
@@ -682,6 +804,7 @@ async fn every_detection_category_blocks_with_zero_remote_requests() {
 async fn profile_routes_and_pool_overrides_block_detected_requests() {
     let (base, hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.models = vec![model(
         "x/m",
         "B",
@@ -868,6 +991,7 @@ async fn blocked_and_restricted_requests_never_leak_credentials_into_logs() {
 
     // 1. blocked credential request (remote pool → no exemption)
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
     let t_quota = test_app(cfg);
     let resp = post_json(&t_quota.app, "/v1/chat/completions", detected_body()).await;
@@ -879,6 +1003,7 @@ async fn blocked_and_restricted_requests_never_leak_credentials_into_logs() {
     //    that would leak if unsanitized, and the restricted failure path
     //    must stay status-only
     let mut cfg = Config::default();
+    cfg.security.strategy = Strategy::Block;
     cfg.local_engines.engines.push(LocalEngineConfig {
         url: format!("{leaky_base}/eng"),
         kind: None,

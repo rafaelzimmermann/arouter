@@ -1,5 +1,9 @@
-//! Bounded inspection of original JSON. Results retain no payload values or keys.
-use super::patterns::{self, Category};
+//! Bounded inspection of original JSON. Verdict locations are built
+//! from recognized schema field names only; `matched_text` carries the
+//! exact detected credential for gated (`--debug`) diagnostics and for
+//! the redaction strategy — it must never reach logs, metrics or client
+//! errors ungated.
+use super::patterns::{self, Category, Match};
 use crate::config::SecurityConfig;
 use serde_json::Value;
 
@@ -44,6 +48,47 @@ pub fn scan(value: &Value, cfg: &SecurityConfig, limits: Limits) -> Verdict {
         max_depth: limits.depth,
     };
     state.walk(value, "", None, 0).unwrap_or(Verdict::Clean)
+}
+
+/// Placeholder substituted for every detected credential under the
+/// `redact` strategy. Bracketed and non-credential-shaped, so it can
+/// never re-trigger a detector.
+pub const REDACTED: &str = "[REDACTED]";
+
+/// Redaction pass (`strategy = "redact"`): walk the ENTIRE payload,
+/// replacing every detected credential with [`REDACTED`] instead of
+/// stopping at the first hit. Mirrors `scan`'s bounds and embedded-JSON
+/// rules (fail closed on exhaustion, parse serialized tool arguments);
+/// embedded JSON is re-serialized in place when its decoded content was
+/// redacted. Returns `Detected` (first match — metrics and gated
+/// diagnostics only, the payload is already sanitized), `Clean` when
+/// nothing matched, or `Incomplete` when the inspection budget ran out:
+/// a partially redacted payload is never forwarded, callers fail closed
+/// exactly like `scan`.
+pub fn redact(value: &mut Value, cfg: &SecurityConfig, limits: Limits) -> Verdict {
+    if !cfg.enabled {
+        return Verdict::Clean;
+    }
+    let mut redactor = Redactor {
+        cfg,
+        remaining: limits,
+        max_depth: limits.depth,
+        incomplete: false,
+        first: None,
+    };
+    redactor.walk(value, "", None, 0);
+    if redactor.incomplete {
+        return Verdict::Incomplete;
+    }
+    redactor
+        .first
+        .map_or(Verdict::Clean, |(category, location, matched_text)| {
+            Verdict::Detected {
+                category,
+                location,
+                matched_text,
+            }
+        })
 }
 
 struct State<'a> {
@@ -98,11 +143,11 @@ impl State<'_> {
         if embedded.is_some() && field.is_some() && !matches!(trimmed, "{}" | "[]") {
             // Preserve outer-field value checks (e.g. bracketed password strings
             // like `"[12345]"`) while still validating the actual value shape.
-            if let Some(category) = patterns::detect(trimmed, field, self.cfg) {
+            if let Some(matched) = patterns::detect(trimmed, field, self.cfg) {
                 return Some(Verdict::Detected {
-                    category,
+                    category: matched.category,
                     location: path.into(),
-                    matched_text: trimmed.to_owned(),
+                    matched_text: matched.secret,
                 });
             }
         }
@@ -113,11 +158,11 @@ impl State<'_> {
             // Keep format-based API-key scanning in the decoded traversal.
             raw_cfg.detect_api_keys = false;
         }
-        if let Some(category) = patterns::detect(text, field, &raw_cfg) {
+        if let Some(matched) = patterns::detect(text, field, &raw_cfg) {
             return Some(Verdict::Detected {
-                category,
+                category: matched.category,
                 location: path.into(),
-                matched_text: text.to_owned(),
+                matched_text: matched.secret,
             });
         }
         // Tool arguments can contain serialized JSON. Parsing is bounded by
@@ -258,6 +303,184 @@ fn safe_field(key: &str) -> &'static str {
     }
 }
 
+/// Mutating counterpart of [`State`] for the `redact` strategy: keeps
+/// walking after a match and replaces the credential in place, so one
+/// pass sanitizes every occurrence instead of stopping at the first.
+struct Redactor<'a> {
+    cfg: &'a SecurityConfig,
+    remaining: Limits,
+    max_depth: usize,
+    incomplete: bool,
+    first: Option<(Category, String, String)>,
+}
+
+impl Redactor<'_> {
+    fn charge(&mut self, bytes: usize) -> bool {
+        match self.remaining.bytes.checked_sub(bytes) {
+            Some(n) => {
+                self.remaining.bytes = n;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn over_budget(&mut self) -> bool {
+        self.incomplete = true;
+        false
+    }
+
+    /// First match wins the verdict; later matches only redact.
+    fn record(&mut self, category: Category, location: &str, secret: &str) {
+        if self.first.is_none() {
+            self.first = Some((category, location.into(), secret.into()));
+        }
+    }
+
+    /// Redact every credential inside one text value; true when modified.
+    fn text(&mut self, text: &mut String, path: &str, field: Option<&str>, depth: usize) -> bool {
+        if !self.charge(text.len()) {
+            return self.over_budget();
+        }
+        let trimmed = text.trim();
+        let expected = matches!(field, Some("arguments" | "input"));
+        let candidate = trimmed.starts_with('{') || trimmed.starts_with('[');
+        let embedded = if candidate {
+            if text.len() > self.remaining.embedded_bytes {
+                return self.over_budget();
+            } else {
+                match serde_json::from_str::<PreservedValue>(trimmed) {
+                    Ok(value) => Some(value.0),
+                    Err(error)
+                        if expected
+                            || error.to_string().contains("recursion limit")
+                            || error.to_string().contains("duplicate member") =>
+                    {
+                        return self.over_budget();
+                    }
+                    Err(_) => None,
+                }
+            }
+        } else {
+            None
+        };
+        // Field-value rules on the whole bracketed value: a secret-named
+        // field (password/cloud) whose value is serialized JSON is wholly
+        // the credential, so the placeholder replaces it entirely. Other
+        // fields (e.g. tool `arguments`) keep their structure: secrets
+        // inside the serialized text are patched by the decoded walk
+        // below, not by nuking the whole value.
+        if embedded.is_some() && field.is_some() && !matches!(trimmed, "{}" | "[]") {
+            if let Some(Match { category, secret }) =
+                field.and_then(|field| patterns::field_value_match(trimmed, field, self.cfg))
+            {
+                self.record(category, path, &secret);
+                *text = REDACTED.into();
+                return true;
+            }
+        }
+        let mut raw_cfg = self.cfg.clone();
+        if embedded.is_some() {
+            raw_cfg.detect_passwords = false;
+            raw_cfg.detect_api_keys = false;
+        }
+        let mut modified = false;
+        // A single value can carry several distinct credentials; keep
+        // scanning until nothing matches. Each replacement removes every
+        // occurrence of one secret, so the loop always makes progress.
+        while let Some(Match { category, secret }) = patterns::detect(text, field, &raw_cfg) {
+            self.record(category, path, &secret);
+            *text = text.replace(&secret, REDACTED);
+            modified = true;
+        }
+        // Embedded tool arguments: redact the decoded structure, then
+        // re-serialize. The decoded walk runs the full rule set, so it
+        // covers format-based credentials the raw pass above found
+        // inside the serialized text as well.
+        if let Some(mut inner) = embedded {
+            if self.walk(&mut inner, path, None, depth + 1) {
+                if let Ok(serialized) = serde_json::to_string(&inner) {
+                    *text = serialized;
+                    modified = true;
+                }
+            }
+        }
+        modified
+    }
+
+    fn walk(&mut self, value: &mut Value, path: &str, field: Option<&str>, depth: usize) -> bool {
+        if depth > self.max_depth || self.remaining.nodes == 0 {
+            return self.over_budget();
+        }
+        self.remaining.nodes -= 1;
+        // Charge field context every time it is normalized by detection,
+        // including repeated array elements under a long arbitrary key.
+        if !self.charge(field.map_or(0, str::len)) {
+            return self.over_budget();
+        }
+        match value {
+            Value::String(text) => self.text(text, path, field, depth),
+            Value::Object(map) => {
+                let mut modified = false;
+                let mut rebuilt = serde_json::Map::new();
+                for (mut key, mut val) in std::mem::take(map) {
+                    let segment = safe_field(&key);
+                    let next = if path.is_empty() {
+                        segment.into()
+                    } else {
+                        format!("{path}.{segment}")
+                    };
+                    // Keys are content: a credential inside a key is
+                    // redacted too (keys never carry embedded JSON).
+                    // Distinct secret keys can collide after redaction;
+                    // suffix to keep both members.
+                    if !self.charge(key.len()) {
+                        return self.over_budget();
+                    }
+                    if let Some(Match { category, secret }) = patterns::detect(&key, None, self.cfg)
+                    {
+                        self.record(category, &next, &secret);
+                        key = key.replace(&secret, REDACTED);
+                        modified = true;
+                    }
+                    if self.walk(&mut val, &next, Some(key.as_str()), depth + 1) {
+                        modified = true;
+                    }
+                    let mut owned = key.clone();
+                    let mut n = 1;
+                    while rebuilt.contains_key(&owned) {
+                        owned = format!("{key}[{n}]");
+                        n += 1;
+                    }
+                    rebuilt.insert(owned, val);
+                }
+                *map = rebuilt;
+                modified
+            }
+            Value::Array(array) => {
+                let mut modified = false;
+                for (i, val) in array.iter_mut().enumerate() {
+                    if self.walk(val, &format!("{path}[{i}]"), field, depth + 1) {
+                        modified = true;
+                    }
+                }
+                modified
+            }
+            // Numeric populated password fields are also secrets; the
+            // number becomes the placeholder string.
+            Value::Number(_) => {
+                let mut text = value.to_string();
+                let modified = self.text(&mut text, path, field, depth);
+                if modified {
+                    *value = Value::String(text);
+                }
+                modified
+            }
+            Value::Bool(_) | Value::Null => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,17 +505,20 @@ mod tests {
         }
     }
     #[test]
-    fn keys_are_scanned_but_never_exposed() {
+    fn keys_are_scanned_but_locations_never_expose_them() {
         let secret = format!("sk-proj-{}", "0123456789abcdef".repeat(3));
         let result = inspect(json!({"metadata":{secret.clone():"ordinary"}}));
         assert_eq!(
             result,
             Verdict::Detected {
                 category: Category::ApiKey,
-                location: "metadata.<unknown>".into()
+                location: "metadata.<unknown>".into(),
+                matched_text: secret.clone(),
             }
         );
-        assert!(!format!("{result:?}").contains(&secret));
+        // matched_text deliberately carries the credential for gated
+        // diagnostics/redaction, but locations never expose raw keys —
+        // asserted above by the exact location equality.
     }
     #[test]
     fn limits_fail_closed() {
@@ -407,5 +633,104 @@ mod tests {
             ),
             Verdict::Clean
         );
+    }
+
+    // ── redaction strategy ──
+
+    fn redacted(v: &mut Value) -> Verdict {
+        redact(v, &SecurityConfig::default(), Limits::default())
+    }
+
+    #[test]
+    fn redaction_sanitizes_every_match_and_keeps_the_rest() {
+        let key = format!("sk-proj-{}", "0123456789abcdef".repeat(3));
+        let other = format!("ghp_{}", "0123456789abcdef".repeat(3));
+        let mut v = json!({"messages":[
+            {"role":"user","content":format!("my key is {key} please rotate")},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":format!("also {other} and again {key}")},
+        ]});
+        let verdict = redacted(&mut v);
+        assert!(matches!(
+            verdict,
+            Verdict::Detected {
+                category: Category::ApiKey,
+                ..
+            }
+        ));
+        assert_eq!(
+            v["messages"][0]["content"],
+            json!(format!("my key is {REDACTED} please rotate"))
+        );
+        assert_eq!(v["messages"][1]["content"], "ok");
+        assert_eq!(
+            v["messages"][2]["content"],
+            json!(format!("also {REDACTED} and again {REDACTED}"))
+        );
+        assert!(!v.to_string().contains(&key));
+        assert!(!v.to_string().contains(&other));
+    }
+
+    #[test]
+    fn redaction_rewrites_embedded_tool_arguments_and_secret_keys() {
+        let mut v =
+            json!({"tool_calls":[{"function":{"arguments":"{\"password\":\"synthetic\"}"}}]});
+        let verdict = redacted(&mut v);
+        assert!(matches!(
+            verdict,
+            Verdict::Detected {
+                category: Category::Password,
+                ..
+            }
+        ));
+        let args = v["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        assert_eq!(args, "{\"password\":\"[REDACTED]\"}");
+
+        let secret_key = format!("sk-ant-{}", "0123456789abcdef".repeat(3));
+        let mut v = json!({"metadata":{secret_key.clone():"value"}});
+        let verdict = redacted(&mut v);
+        assert!(matches!(
+            verdict,
+            Verdict::Detected {
+                category: Category::ApiKey,
+                ..
+            }
+        ));
+        assert_eq!(v["metadata"]["[REDACTED]"], "value");
+        assert!(!v.to_string().contains(&secret_key));
+    }
+
+    #[test]
+    fn redaction_fail_closed_numeric_passwords_and_clean() {
+        // budget exhaustion → Incomplete: a partially redacted payload is
+        // never forwarded, callers fail closed exactly like `scan`
+        let mut v = json!({"messages":["hello"]});
+        assert_eq!(
+            redact(
+                &mut v,
+                &SecurityConfig::default(),
+                Limits {
+                    bytes: 0,
+                    ..Limits::default()
+                }
+            ),
+            Verdict::Incomplete
+        );
+        // numeric password fields become the placeholder string
+        let mut v = json!({"password": 123456});
+        assert!(matches!(
+            redacted(&mut v),
+            Verdict::Detected {
+                category: Category::Password,
+                ..
+            }
+        ));
+        assert_eq!(v["password"], json!(REDACTED));
+        // nothing matched → payload untouched, Clean verdict
+        let mut v = json!({"content":"hello"});
+        assert_eq!(redacted(&mut v), Verdict::Clean);
+        assert_eq!(v, json!({"content":"hello"}));
     }
 }

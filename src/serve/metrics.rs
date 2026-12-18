@@ -80,6 +80,11 @@ pub const H_SECURITY_BLOCKED: &str =
      credential (reason = rule category), could not finish (inspection_incomplete), \
      or had no scan worker available (scan_overload). Payloads and matched values \
      never appear in metrics.";
+pub const N_SECURITY_REDACTED: &str = "arouter_security_redacted_total";
+pub const H_SECURITY_REDACTED: &str =
+    "Requests whose payload scan found a credential and redacted it (reason = \
+     rule category) before forwarding under [security] strategy = \"redact\". \
+     Payloads and matched values never appear in metrics.";
 pub const N_SECURITY_SCAN: &str = "arouter_security_scan_duration_seconds";
 pub const H_SECURITY_SCAN: &str =
     "Wall-clock duration of payload secret scans, including worker admission \
@@ -471,6 +476,18 @@ impl Metrics {
         );
     }
 
+    /// Redaction strategy: a credential was replaced with [REDACTED] and
+    /// the sanitized request forwarded. `reason` is a fixed scanner
+    /// category — never payload-derived.
+    pub fn record_security_redacted(&self, reason: &str) {
+        self.counter_inc(
+            N_SECURITY_REDACTED,
+            H_SECURITY_REDACTED,
+            &[("reason", reason.into())],
+            1.0,
+        );
+    }
+
     pub fn record_limit(&self, reason: &str, layer: &str, window: &str) {
         self.counter_inc(
             "arouter_limit_events_total",
@@ -686,6 +703,7 @@ mod tests {
         m.record_security_blocked("api_key");
         m.record_security_blocked("inspection_incomplete");
         m.record_security_blocked("scan_overload");
+        m.record_security_redacted("password");
         m.record_security_scan(0.004);
         let out = m.render();
         assert!(out.contains("# TYPE arouter_security_blocked_total counter\n"));
@@ -694,6 +712,8 @@ mod tests {
             out.contains("arouter_security_blocked_total{reason=\"inspection_incomplete\"} 1\n")
         );
         assert!(out.contains("arouter_security_blocked_total{reason=\"scan_overload\"} 1\n"));
+        assert!(out.contains("# TYPE arouter_security_redacted_total counter\n"));
+        assert!(out.contains("arouter_security_redacted_total{reason=\"password\"} 1\n"));
         assert!(out.contains("# TYPE arouter_security_scan_duration_seconds histogram\n"));
         assert!(out.contains("arouter_security_scan_duration_seconds_bucket{le=\"0.005\"} 1\n"));
         assert!(out.contains("arouter_security_scan_duration_seconds_count 1\n"));

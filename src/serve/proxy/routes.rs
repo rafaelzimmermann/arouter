@@ -1002,36 +1002,52 @@ async fn handle_chat_restricted(
                 location,
                 matched_text,
             } => {
-                let model_clean = payload
-                    .get("model")
-                    .map(|v| {
-                        crate::security::scanner::scan(
-                            v,
-                            &rt.cfg.security,
-                            crate::security::scanner::Limits::default(),
-                        ) == crate::security::scanner::Verdict::Clean
-                    })
-                    .unwrap_or(false);
-                let exemptable = pool == "local"
-                    && !rt.cfg.security.block_local
-                    && rt.cfg.local_engines.engines.iter().any(|e| e.trusted)
-                    && model_clean
-                    && location != "model";
-                if exemptable {
-                    true
-                } else {
-                    st.metrics.record_security_blocked(category.as_str());
+                // `redact` strategy: the scan worker already replaced
+                // every match with [REDACTED] in `payload`, so the
+                // sanitized request simply flows on — no rejection, no
+                // trusted-local restriction, the credential never leaves
+                // the process. Record and continue.
+                if rt.cfg.security.strategy.is_redact() {
+                    st.metrics.record_security_redacted(category.as_str());
                     tracing::warn!(
-                        event = "arouter_security_blocked",
+                        event = "arouter_security_redacted",
                         reason = category.as_str(),
                         location = %location,
                         matched_text = st.debug_secret_logs.then_some(matched_text.as_str()),
-                        "request blocked by secret detection"
+                        "request secret redacted before forwarding"
                     );
-                    return crate::security::policy::secret_detected_error(
-                        wire == Wire::Anthropic,
-                        matched_text,
-                    );
+                    false
+                } else {
+                    let model_clean = payload
+                        .get("model")
+                        .map(|v| {
+                            crate::security::scanner::scan(
+                                v,
+                                &rt.cfg.security,
+                                crate::security::scanner::Limits::default(),
+                            ) == crate::security::scanner::Verdict::Clean
+                        })
+                        .unwrap_or(false);
+                    let exemptable = pool == "local"
+                        && !rt.cfg.security.block_local
+                        && rt.cfg.local_engines.engines.iter().any(|e| e.trusted)
+                        && model_clean
+                        && location != "model";
+                    if exemptable {
+                        true
+                    } else {
+                        st.metrics.record_security_blocked(category.as_str());
+                        tracing::warn!(
+                            event = "arouter_security_blocked",
+                            reason = category.as_str(),
+                            location = %location,
+                            matched_text = st.debug_secret_logs.then_some(matched_text.as_str()),
+                            "request blocked by secret detection"
+                        );
+                        return crate::security::policy::secret_detected_error(
+                            wire == Wire::Anthropic,
+                        );
+                    }
                 }
             }
         }
@@ -1284,16 +1300,7 @@ async fn handle_chat_restricted(
                         "request blocked by secret detection"
                     );
                 }
-                let matched_text = match &verdict {
-                    crate::security::scanner::Verdict::Detected { matched_text, .. } => {
-                        matched_text.as_str()
-                    }
-                    _ => "",
-                };
-                return crate::security::policy::secret_detected_error(
-                    wire == Wire::Anthropic,
-                    matched_text,
-                );
+                return crate::security::policy::secret_detected_error(wire == Wire::Anthropic);
             }
             // verdict is Detected here, so Allow/RejectIncomplete are
             // unreachable; fail closed regardless.

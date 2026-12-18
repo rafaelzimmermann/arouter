@@ -290,8 +290,10 @@ kind = "auto"                     # auto | ollama | llamacpp
 # scanning without losing your policy settings).
 
 [security]
-enabled = true                # master switch (false = no scanning, no blocks)
-block_local = false           # true = reject matches even for trusted local engines
+enabled = true                # master switch (false = no scanning, no policy)
+strategy = "redact"           # "redact": replace matched secrets with [REDACTED] and forward
+                               # "block": reject the request with a 400 secret_detected error
+block_local = false           # block strategy only: reject matches even for trusted local engines
 detect_api_keys = true        # OpenAI / Anthropic / Gemini key formats
 detect_passwords = true       # populated password fields and assignments
 detect_private_keys = true    # PEM and OpenSSH private key markers

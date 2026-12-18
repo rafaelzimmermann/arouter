@@ -554,10 +554,18 @@ impl QuotaWatcherConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
-    /// Master switch. `false` skips scanning entirely (inert, no blocks).
+    /// Master switch. `false` skips scanning entirely (inert, no blocks,
+    /// no redaction).
     pub enabled: bool,
+    /// What happens to a detected credential. `redact` (default)
+    /// replaces the matched secret with a `[REDACTED]` placeholder and
+    /// forwards the sanitized request; `block` keeps the original
+    /// reject-with-400 behavior (docs/secret-detection-plan.md).
+    pub strategy: Strategy,
     /// Reject matches even for trusted local destinations (T7: engines
     /// marked `trusted = true` under `[[local_engines.engines]]`).
+    /// Block-strategy only: under `redact` there is nothing left to
+    /// restrict, the credential never leaves the process.
     pub block_local: bool,
     /// OpenAI / Anthropic / Gemini key formats.
     pub detect_api_keys: bool,
@@ -578,6 +586,7 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            strategy: Strategy::Redact,
             block_local: false,
             detect_api_keys: true,
             detect_passwords: true,
@@ -586,6 +595,25 @@ impl Default for SecurityConfig {
             detect_connection_strings: true,
             detect_high_entropy: false,
         }
+    }
+}
+
+/// Action taken on a detected credential.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Strategy {
+    /// Replace the matched secret with a `[REDACTED]` placeholder in the
+    /// forwarded payload and continue processing normally.
+    #[default]
+    Redact,
+    /// Reject the request with a 400 `secret_detected` error before any
+    /// upstream contact (the pre-redaction default).
+    Block,
+}
+
+impl Strategy {
+    pub fn is_redact(self) -> bool {
+        matches!(self, Strategy::Redact)
     }
 }
 
@@ -1911,6 +1939,7 @@ grades = { "y/super" = "Z9" }"#)
     fn security_defaults_match_the_plan() {
         let s = SecurityConfig::default();
         assert!(s.enabled);
+        assert_eq!(s.strategy, Strategy::Redact);
         assert!(!s.block_local);
         assert!(s.detect_api_keys);
         assert!(s.detect_passwords);
@@ -1939,9 +1968,14 @@ grades = { "y/super" = "Z9" }"#)
         let s: SecurityConfig =
             toml::from_str("enabled = false\nblock_local = true\ndetect_api_keys = false").unwrap();
         assert!(!s.enabled);
+        assert_eq!(s.strategy, Strategy::Redact);
         assert!(s.block_local);
         assert!(!s.detect_api_keys);
         assert!(s.detect_passwords); // untouched fields keep defaults
+        let s: SecurityConfig = toml::from_str("strategy = \"block\"").unwrap();
+        assert_eq!(s.strategy, Strategy::Block);
+        assert!(!s.block_local);
+        assert!(toml::from_str::<SecurityConfig>("strategy = \"redact!\"").is_err());
     }
 
     #[test]

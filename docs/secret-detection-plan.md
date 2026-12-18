@@ -5,11 +5,24 @@
 rollout item: dashboard counts and administrative settings, tracked for
 the web-console work.
 
+**Strategy** — The default handling of a detected credential is now
+**redaction**, not rejection: `[security] strategy = "redact"` (the
+default) replaces every matched secret with a `[REDACTED]` placeholder
+and forwards the sanitized request; `strategy = "block"` keeps the
+original reject-with-400 behavior including the trusted-local exemption
+matrix. Redaction is per-secret (the exact matched credential, never the
+surrounding message), so the rest of the payload — prompts, tool calls,
+conversation history — is forwarded verbatim. Inspection remains local
+and fail-closed in both modes: an incomplete scan is never treated as
+clean, and a partially redacted payload is never forwarded.
+
 ## Goal
 
 Prevent arouter from sending detected credentials to remote inference providers.
-Reject affected requests with an actionable error before opening an upstream
-connection or starting a response stream. Keep scanning entirely local.
+Under the default strategy, replace the credential with a placeholder and forward
+the sanitized request; under `block`, reject affected requests with an actionable
+error before opening an upstream connection or starting a response stream. Keep
+scanning entirely local.
 
 ## Request handling
 
@@ -19,10 +32,14 @@ connection or starting a response stream. Keep scanning entirely local.
 2. Apply the same check to every route variant of OpenAI chat completions
    and Anthropic messages. Include streaming and non-streaming requests.
    Exclude arouter authentication headers and administrative endpoints.
-3. For a match, reject any request that permits remote routing, including
+3. Under `block`, reject any request that permits remote routing, including
    automatic and mixed pools. Allow an explicitly local request only when
    local exemptions are enabled and its destination is trusted. Restrict
-   that request to trusted local execution for its entire lifetime.
+   that request to trusted local execution for its entire lifetime. Under
+   the default `redact` strategy there is nothing to restrict — the
+   credential is replaced before routing and the sanitized request flows
+   normally (including to remote pools), with `arouter_security_redacted_total`
+   counting what was redacted.
 4. In `src/serve/proxy/attempt.rs`, check the actual destination before
    every attempt, including retries, redirects and cross-pool fallback.
    Disable automatic HTTP redirect following for restricted requests and
@@ -83,10 +100,10 @@ Larger strings starting with `[` or `{` return an incomplete inspection result,
 even when they are prose rather than JSON. Ordinary smaller bracket-leading
 prose is scanned as text. Duplicate embedded JSON members also fail closed.
 
-## Client errors
+## Client errors (block strategy only)
 
-Return HTTP 400 for detected credentials. Reject the entire request without
-silently editing it. For OpenAI clients, use an error like this one.
+Under `block`, return HTTP 400 for detected credentials. Reject the entire request
+without silently editing it. For OpenAI clients, use an error like this one.
 
 ```json
 {
@@ -101,8 +118,10 @@ silently editing it. For OpenAI clients, use an error like this one.
 
 Current implementation uses generic credential guidance and `param: null` for
 OpenAI errors rather than including a location. Scanner locations remain
-internal. T10 must test exact envelopes for incomplete inspection as well as
-credential detection.
+internal, and no part of the matched credential is ever echoed in a client
+error body — the exact match is available on the verdict for gated `--debug`
+diagnostics only. T10 must test exact envelopes for incomplete inspection as
+well as credential detection.
 
 For Anthropic clients, use the standard top-level `type: error` envelope
 with `error.type` set to `invalid_request_error` and the same safe guidance.
@@ -116,7 +135,8 @@ Add these settings to `src/config.rs` and document them in `config.example.toml`
 ```toml
 [security]
 enabled = true
-block_local = false
+strategy = "redact"         # "block" = reject with a 400 secret_detected error
+block_local = false           # block strategy only: reject even for trusted local
 detect_api_keys = true
 detect_passwords = true
 detect_private_keys = true
@@ -125,7 +145,8 @@ detect_connection_strings = true
 detect_high_entropy = false
 ```
 
-With `block_local = true`, reject matches even for trusted local destinations.
+With `strategy = "block"`, `block_local = true` rejects matches even for
+trusted local destinations.
 
 ## Implementation and rollout
 
@@ -135,6 +156,7 @@ With `block_local = true`, reject matches even for trusted local destinations.
 2. Enforce destination restrictions across routing and fallback. Ship this
    together with step 1 after the integration tests pass.
 3. Add Prometheus counters such as `arouter_security_blocked_total{reason="api_key"}`
+   and `arouter_security_redacted_total{reason="api_key"}` (strategy = "redact")
    and a scan duration histogram named `arouter_security_scan_duration_seconds`.
    Use fixed reason labels. Add dashboard counts and administrative settings.
    Keep payloads and matched values out of logs, traces and metrics from day one.

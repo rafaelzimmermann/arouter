@@ -52,10 +52,11 @@ fn default_config_detects_every_labeled_positive() {
     for case in &c.positives {
         let expected = expected_category(case);
         match patterns::detect(&case.text, case.field.as_deref(), &cfg) {
-            Some(category) if category == expected => {}
+            Some(matched) if matched.category == expected => {}
             other => missed.push(format!(
-                "{}: expected {expected:?}, got {other:?}",
-                case.name
+                "{}: expected {expected:?}, got {:?}",
+                case.name,
+                other.map(|m| m.category)
             )),
         }
     }
@@ -73,8 +74,8 @@ fn default_config_has_zero_false_positives_on_labeled_negatives() {
     let c = corpus();
     let mut hits = Vec::new();
     for case in &c.negatives {
-        if let Some(category) = patterns::detect(&case.text, case.field.as_deref(), &cfg) {
-            hits.push(format!("{} ({:?})", case.name, category));
+        if let Some(matched) = patterns::detect(&case.text, case.field.as_deref(), &cfg) {
+            hits.push(format!("{} ({:?})", case.name, matched.category));
         }
     }
     assert!(
@@ -95,8 +96,8 @@ fn entropy_toggled_on_stays_clean_on_negatives_and_catches_secret_fields() {
     let c = corpus();
     let mut hits = Vec::new();
     for case in &c.negatives {
-        if let Some(category) = patterns::detect(&case.text, case.field.as_deref(), &cfg) {
-            hits.push(format!("{} ({:?})", case.name, category));
+        if let Some(matched) = patterns::detect(&case.text, case.field.as_deref(), &cfg) {
+            hits.push(format!("{} ({:?})", case.name, matched.category));
         }
     }
     assert!(
@@ -111,7 +112,10 @@ fn entropy_toggled_on_stays_clean_on_negatives_and_catches_secret_fields() {
         Some("client_secret"),
         &cfg,
     );
-    assert_eq!(caught, Some(patterns::Category::HighEntropy));
+    assert_eq!(
+        caught.map(|m| m.category),
+        Some(patterns::Category::HighEntropy)
+    );
 }
 
 #[test]

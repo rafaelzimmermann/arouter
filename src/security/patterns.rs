@@ -3,7 +3,9 @@
 //! character-class constraints, Shannon entropy floors, and global/per-rule
 //! allowlists and stopwords so keywords, variable names, type annotations,
 //! prose, and bare PEM headers never trigger without actual credential values.
-//! Results contain categories only, never matched text.
+//! Results carry the rule category and the exact matched secret value —
+//! never surrounding text — so the redaction strategy can replace
+//! precisely the credential and keep the rest of the payload intact.
 use crate::config::SecurityConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,8 +21,9 @@ pub enum Category {
 }
 
 impl Category {
-    /// Fixed Prometheus `reason` label (`arouter_security_blocked_total`).
-    /// Values are part of the metric contract — never payload-derived.
+    /// Fixed Prometheus `reason` label (`arouter_security_blocked_total`
+    /// / `arouter_security_redacted_total`). Values are part of the
+    /// metric contract — never payload-derived.
     pub const fn as_str(self) -> &'static str {
         match self {
             Category::ApiKey => "api_key",
@@ -31,6 +34,26 @@ impl Category {
             Category::ConnectionString => "connection_string",
             Category::Authorization => "authorization",
             Category::HighEntropy => "high_entropy",
+        }
+    }
+}
+
+/// A confirmed detection: the rule category plus the exact matched
+/// secret value (the credential itself, not the surrounding text).
+/// The redaction strategy replaces every occurrence of `secret` with
+/// the `[REDACTED]` placeholder; the block strategy only uses it for
+/// gated diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    pub category: Category,
+    pub secret: String,
+}
+
+impl Match {
+    fn new(category: Category, secret: impl AsRef<str>) -> Self {
+        Self {
+            category,
+            secret: secret.as_ref().to_owned(),
         }
     }
 }
@@ -543,7 +566,7 @@ fn is_entropy_eligible_field(key: &str) -> bool {
 /// and a closing `-----END ... KEY( BLOCK)?-----` enclosing >= 64 base64 key-material
 /// bytes with Shannon entropy >= 3.0, and no source-code string delimiters inside the
 /// armor body. Bare PEM header literals in code, diffs, or prose never match.
-fn has_private_key_block(text: &str) -> bool {
+fn has_private_key_block(text: &str) -> Option<std::ops::Range<usize>> {
     for (idx, _) in text.match_indices("-----") {
         let after_dashes = &text[idx + 5..];
         if after_dashes.len() < 20 || !starts_with_ignore_ascii_case(after_dashes, "BEGIN ") {
@@ -584,7 +607,11 @@ fn has_private_key_block(text: &str) -> bool {
                             || ends_with_ignore_ascii_case(end_label, "KEY BLOCK"))
                     {
                         if is_valid_pem_key_body(&window[..pos]) {
-                            return true;
+                            // span covers `-----BEGIN … -----` through the
+                            // closing `-----END … KEY( BLOCK)?-----` so
+                            // redaction removes exactly the armored block
+                            let end = body_start + pos + 5 + 4 + end_close + 5;
+                            return Some(idx..end);
                         }
                         break;
                     }
@@ -593,7 +620,7 @@ fn has_private_key_block(text: &str) -> bool {
             search_from = pos + 5;
         }
     }
-    false
+    None
 }
 
 fn is_valid_pem_key_body(body: &str) -> bool {
@@ -664,23 +691,39 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
         && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
+/// Field-value rules only (no assignment/token/context scanning): does
+/// the value of a secret-named field constitute a whole-value
+/// credential? The redaction pass uses this to decide between
+/// replacing an entire value and patching a secret embedded inside it
+/// (e.g. tool arguments containing a `password` assignment).
+pub(crate) fn field_value_match(text: &str, field: &str, cfg: &SecurityConfig) -> Option<Match> {
+    if cfg.detect_passwords && secret_field(field) && is_valid_password_field_value(text) {
+        return Some(Match::new(Category::Password, text));
+    }
+    if cfg.detect_api_keys && cloud_field(field) && is_valid_cloud_secret_value(field, text) {
+        return Some(Match::new(Category::CloudCredential, text));
+    }
+    None
+}
+
 /// Scan an individual text value (or object key). `field` is its JSON
 /// field name when available, never retained in the result. Cloud rules
 /// follow detect_api_keys; authorization rules follow detect_tokens.
-pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<Category> {
+/// Returns the rule category and the exact matched secret value so the
+/// caller can redact precisely the credential.
+pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<Match> {
     if !cfg.enabled {
         return None;
     }
     if let Some(key) = field {
-        if cfg.detect_passwords && secret_field(key) && is_valid_password_field_value(text) {
-            return Some(Category::Password);
-        }
-        if cfg.detect_api_keys && cloud_field(key) && is_valid_cloud_secret_value(key, text) {
-            return Some(Category::CloudCredential);
+        if let Some(matched) = field_value_match(text, key, cfg) {
+            return Some(matched);
         }
     }
-    if cfg.detect_private_keys && has_private_key_block(text) {
-        return Some(Category::PrivateKey);
+    if cfg.detect_private_keys {
+        if let Some(span) = has_private_key_block(text) {
+            return Some(Match::new(Category::PrivateKey, &text[span]));
+        }
     }
     let entropy_eligible = cfg.detect_high_entropy && field.is_some_and(is_entropy_eligible_field);
 
@@ -701,7 +744,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                 if let Some(tail) = token.strip_prefix(prefix) {
                     matched_specific_sk = true;
                     if tail.len() >= min && !is_placeholder(token) && entropy(tail) >= 3.0 {
-                        return Some(Category::ApiKey);
+                        return Some(Match::new(Category::ApiKey, token));
                     }
                     break;
                 }
@@ -712,7 +755,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                         && tail.bytes().all(|b| b.is_ascii_hexdigit())
                         && entropy(tail) >= 3.0
                     {
-                        return Some(Category::ApiKey);
+                        return Some(Match::new(Category::ApiKey, token));
                     }
                 } else if let Some(tail) = token.strip_prefix("sk-") {
                     // OpenAI `T3BlbkFJ` signature or legacy alphanumeric key (no hyphens/underscores,
@@ -720,14 +763,14 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                     let valid_legacy = (tail.contains("T3BlbkFJ") && tail.len() >= 40)
                         || (tail.len() >= 32 && tail.bytes().all(|b| b.is_ascii_alphanumeric()));
                     if valid_legacy && !is_placeholder(token) && entropy(tail) >= 3.0 {
-                        return Some(Category::ApiKey);
+                        return Some(Match::new(Category::ApiKey, token));
                     }
                 } else if let Some(tail) = token.strip_prefix("AIza") {
                     if (35..=45).contains(&tail.len())
                         && !is_placeholder(token)
                         && entropy(tail) >= 3.5
                     {
-                        return Some(Category::ApiKey);
+                        return Some(Match::new(Category::ApiKey, token));
                     }
                 }
             }
@@ -748,7 +791,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                 && !token.ends_with("EXAMPLE")
                 && entropy(token) >= 3.0
             {
-                return Some(Category::CloudCredential);
+                return Some(Match::new(Category::CloudCredential, token));
             }
         }
         if cfg.detect_tokens
@@ -787,7 +830,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                 })
             }))
         {
-            return Some(Category::Token);
+            return Some(Match::new(Category::Token, token));
         }
         if entropy_eligible
             && (32..=256).contains(&token.len())
@@ -795,7 +838,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
             && !is_identifier_only(token)
             && entropy(token) >= 4.5
         {
-            return Some(Category::HighEntropy);
+            return Some(Match::new(Category::HighEntropy, token));
         }
     }
 
@@ -814,7 +857,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
                     && entropy(core) >= 3.0
                 {
-                    return Some(Category::CloudCredential);
+                    return Some(Match::new(Category::CloudCredential, word));
                 }
             }
             if (37..=40).contains(&word.len())
@@ -828,7 +871,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'~' | b'.' | b'-'))
                 && entropy(word) >= 3.0
             {
-                return Some(Category::CloudCredential);
+                return Some(Match::new(Category::CloudCredential, word));
             }
         }
     }
@@ -850,7 +893,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
                         && entropy(token) >= 3.0
                     {
-                        return Some(Category::Token);
+                        return Some(Match::new(Category::Token, token));
                     }
                 }
             }
@@ -918,7 +961,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                     .any(|c| c.is_whitespace() || matches!(c, ';' | ',' | '#'))
             };
             if rest.len() > end && !complete {
-                return Some(category);
+                return Some(Match::new(category, window));
             }
             let value = assignment_value(&rest[..end]);
             let valid = match category {
@@ -933,7 +976,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                 _ => false,
             };
             if valid {
-                return Some(category);
+                return Some(Match::new(category, value));
             }
         }
     }
@@ -967,21 +1010,20 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                         // must decode as standard Base64 `user:password` whose password is
                         // not a placeholder — eliminating prose ("basic routing.") and words.
                         if context && is_valid_basic_credentials(value) {
-                            return Some(Category::Authorization);
+                            return Some(Match::new(Category::Authorization, value));
                         }
                     } else if is_valid_bearer_token(value, context) {
-                        return Some(Category::Authorization);
+                        return Some(Match::new(Category::Authorization, value));
                     }
                 }
             }
             previous = word;
         }
         // Gitleaks `curl-auth-user`: `curl ... (-u|--user) user:password`
-        if text.contains("curl")
-            && (text.contains("-u") || text.contains("--user"))
-            && has_curl_user_secret(text)
-        {
-            return Some(Category::Authorization);
+        if text.contains("curl") && (text.contains("-u") || text.contains("--user")) {
+            if let Some(cred) = curl_user_secret(text) {
+                return Some(Match::new(Category::Authorization, cred));
+            }
         }
     }
 
@@ -1009,7 +1051,7 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<C
                         .split_once(':')
                         .is_some_and(|(_, password)| populated(password))
                     {
-                        return Some(Category::ConnectionString);
+                        return Some(Match::new(Category::ConnectionString, info));
                     }
                 }
             }
@@ -1136,7 +1178,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn has_curl_user_secret(text: &str) -> bool {
+fn curl_user_secret(text: &str) -> Option<&str> {
     let mut tokens = text.split_whitespace().peekable();
     let mut saw_curl = false;
     while let Some(tok) = tokens.next() {
@@ -1163,12 +1205,12 @@ fn has_curl_user_secret(text: &str) -> bool {
                     && pass.len() >= 6
                     && populated(pass)
                 {
-                    return true;
+                    return Some(cred);
                 }
             }
         }
     }
-    false
+    None
 }
 
 // Extract only the assigned value so comments and later assignments do not
@@ -1235,7 +1277,10 @@ mod tests {
             ("Basic dTpw", Some("authorization")),
             ("Authorization: Bearer tok123456789abc", None),
         ] {
-            assert_eq!(detect(text, field, &cfg), Some(Category::Authorization));
+            assert_eq!(
+                detect(text, field, &cfg).map(|m| m.category),
+                Some(Category::Authorization)
+            );
         }
         assert_eq!(detect("Basic dTpw", None, &cfg), None);
         // Short / word / placeholder bearer values never trigger
@@ -1290,13 +1335,13 @@ mod tests {
             "Authorization:Bearer tok123456789abc",
         ] {
             assert_eq!(
-                detect(text, None, &cfg),
+                detect(text, None, &cfg).map(|m| m.category),
                 Some(Category::Authorization),
                 "{text}"
             );
         }
         assert_eq!(
-            detect("Bearer tok123456789abc", Some("authorization"), &cfg),
+            detect("Bearer tok123456789abc", Some("authorization"), &cfg).map(|m| m.category),
             Some(Category::Authorization)
         );
         for text in [
@@ -1306,7 +1351,11 @@ mod tests {
             "password='<REDACTED>' password=synthetic",
             "password=changeme",
         ] {
-            assert_eq!(detect(text, None, &cfg), Some(Category::Password), "{text}");
+            assert_eq!(
+                detect(text, None, &cfg).map(|m| m.category),
+                Some(Category::Password),
+                "{text}"
+            );
         }
     }
 
@@ -1334,7 +1383,7 @@ mod tests {
             for len in [0, min - 1, min] {
                 let text = format!("{prefix}{}", sample_tail(len));
                 assert_eq!(
-                    detect(&text, None, &cfg),
+                    detect(&text, None, &cfg).map(|m| m.category),
                     (len == min).then_some(category),
                     "{prefix}/{len}"
                 );
@@ -1390,18 +1439,58 @@ mod tests {
                 Category::Authorization,
             ),
         ] {
-            assert_eq!(detect(&text, None, &cfg), Some(category), "{text}");
+            assert_eq!(
+                detect(&text, None, &cfg).map(|m| m.category),
+                Some(category),
+                "{text}"
+            );
         }
         // AWS `*EXAMPLE` doc keys are allowlisted per Gitleaks `aws-access-token`
         assert_eq!(detect("AKIAIOSFODNN7EXAMPLE", None, &cfg), None);
         // Runtime-assembled partner formats (avoids literal push-protection strings in git blobs)
         let openrouter = format!("{}{}", "sk-or-v1-", "0123456789abcdef".repeat(4));
-        assert_eq!(detect(&openrouter, None, &cfg), Some(Category::ApiKey));
+        assert_eq!(
+            detect(&openrouter, None, &cfg).map(|m| m.category),
+            Some(Category::ApiKey)
+        );
         let slack_hook = format!(
             "https://{}/services/{}/{}/{}",
             "hooks.slack.com", "T0123456789", "B0123456789", "9f2c8a41d7e3b56K01cF4B9D"
         );
-        assert_eq!(detect(&slack_hook, None, &cfg), Some(Category::Token));
+        assert_eq!(
+            detect(&slack_hook, None, &cfg).map(|m| m.category),
+            Some(Category::Token)
+        );
+    }
+
+    #[test]
+    fn matched_secret_is_the_credential_not_the_surrounding_text() {
+        // Redaction replaces exactly what matched, so the surrounding
+        // prompt must survive verbatim.
+        let cfg = SecurityConfig::default();
+        let key = format!("sk-proj-{}", sample_tail(48));
+        let m = detect(&format!("api key: {key} please rotate"), None, &cfg).unwrap();
+        assert_eq!(m.category, Category::ApiKey);
+        assert_eq!(m.secret, key);
+        let m = detect(
+            "run curl -u admin:synthetic-password https://db",
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(m.category, Category::Authorization);
+        assert_eq!(m.secret, "admin:synthetic-password");
+        let m = detect("postgres://user:synthetic-password@db/test", None, &cfg).unwrap();
+        assert_eq!(m.category, Category::ConnectionString);
+        assert_eq!(m.secret, "user:synthetic-password");
+        let pem = sample_pem("PRIVATE KEY");
+        let text = format!("here is my key:\n{pem}\nthanks");
+        let m = detect(&text, None, &cfg).unwrap();
+        assert_eq!(m.category, Category::PrivateKey);
+        assert_eq!(m.secret, pem);
+        // password field values are wholly secret
+        let m = detect("synthetic-password", Some("password"), &cfg).unwrap();
+        assert_eq!(m.secret, "synthetic-password");
     }
 
     #[test]
@@ -1420,10 +1509,13 @@ mod tests {
             assert_eq!(detect(text, None, &cfg), None, "{text}");
         }
         let text = format!("<REDACTED> sk-proj-{}", sample_tail(48));
-        assert_eq!(detect(&text, None, &cfg), Some(Category::ApiKey));
+        assert_eq!(
+            detect(&text, None, &cfg).map(|m| m.category),
+            Some(Category::ApiKey)
+        );
         assert_eq!(detect("<REDACTED>", Some("password"), &cfg), None);
         assert_eq!(
-            detect("synthetic", Some("password"), &cfg),
+            detect("synthetic", Some("password"), &cfg).map(|m| m.category),
             Some(Category::Password)
         );
     }
@@ -1438,11 +1530,11 @@ mod tests {
         assert_eq!(detect(value, Some("secret"), &cfg), None);
         cfg.detect_high_entropy = true;
         assert_eq!(
-            detect(value, Some("secret"), &cfg),
+            detect(value, Some("secret"), &cfg).map(|m| m.category),
             Some(Category::HighEntropy)
         );
         assert_eq!(
-            detect(value, Some("apiKey"), &cfg),
+            detect(value, Some("apiKey"), &cfg).map(|m| m.category),
             Some(Category::HighEntropy)
         );
         // Base64 alphabet tables (`a..z` sequential stopword) and metadata fields stay clean
