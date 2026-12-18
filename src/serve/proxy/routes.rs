@@ -1025,7 +1025,7 @@ async fn handle_chat_restricted(
                         event = "arouter_security_blocked",
                         reason = category.as_str(),
                         location = %location,
-                        matched_text = %matched_text,
+                        matched_text = st.debug_secret_logs.then_some(matched_text.as_str()),
                         "request blocked by secret detection"
                     );
                     return crate::security::policy::secret_detected_error(
@@ -1280,7 +1280,7 @@ async fn handle_chat_restricted(
                         event = "arouter_security_blocked",
                         reason = category.as_str(),
                         location = %location,
-                        matched_text = %matched_text,
+                        matched_text = st.debug_secret_logs.then_some(matched_text.as_str()),
                         "request blocked by secret detection"
                     );
                 }
@@ -1674,6 +1674,7 @@ mod tests {
         ));
         let rt = Arc::new(Runtime::build(cfg, &keys).unwrap());
         AppState {
+            debug_secret_logs: false,
             runtime: Arc::new(RwLock::new(rt)),
             usage: Arc::new(UsageLog::open(dir.to_str().unwrap()).unwrap()),
             metrics: Arc::new(Metrics::new()),

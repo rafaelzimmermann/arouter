@@ -153,6 +153,7 @@ impl Runtime {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub debug_secret_logs: bool,
     /// Immutable runtime snapshot — hot-reload (SIGHUP / config mtime /
     /// discovery) swaps the whole Arc; readers bind
     /// `let rt = st.runtime();` for a consistent view.

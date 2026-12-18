@@ -1085,6 +1085,7 @@ mod tests {
         ));
         let rt = Arc::new(Runtime::build(cfg, &keys).unwrap());
         let state = AppState {
+            debug_secret_logs: false,
             runtime: Arc::new(RwLock::new(rt.clone())),
             usage: Arc::new(UsageLog::open(dir.to_str().unwrap()).unwrap()),
             metrics: Arc::new(Metrics::new()),

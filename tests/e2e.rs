@@ -187,6 +187,7 @@ fn test_app_health_quota(cfg: Config, policy: HealthPolicy, quota_state: QuotaSt
     let web = Arc::new(arouter::web::Web::new(&web_cfg, &dir));
     let tokens = Arc::new(arouter::tokens::TokenStore::open(dir.to_str().unwrap()).unwrap());
     let state = proxy::AppState {
+        debug_secret_logs: false,
         runtime: runtime.clone(),
         usage: usage.clone(),
         metrics: metrics.clone(),

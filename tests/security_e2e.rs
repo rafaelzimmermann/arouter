@@ -48,6 +48,7 @@ fn test_app(cfg: Config) -> TestApp {
         proxy::Runtime::build(cfg, &keys).unwrap(),
     )));
     let state = proxy::AppState {
+        debug_secret_logs: false,
         runtime: runtime.clone(),
         usage: usage.clone(),
         metrics: metrics.clone(),

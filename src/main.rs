@@ -46,6 +46,9 @@ enum Command {
         /// Override the bind address from config
         #[arg(long)]
         bind: Option<String>,
+        /// Include matched credential text in secret detection logs
+        #[arg(long)]
+        debug: bool,
     },
     /// Monitor TUI (htop-style view of the daemon)
     Monitor {
@@ -178,6 +181,7 @@ async fn main() -> anyhow::Result<()> {
         cli.cmd.unwrap_or(Command::Serve {
             config: None,
             bind: None,
+            debug: false,
         })
     };
     match cmd {
@@ -320,7 +324,11 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&output)?);
             Ok(())
         }
-        Command::Serve { config, bind } => serve(config.as_deref(), bind).await,
+        Command::Serve {
+            config,
+            bind,
+            debug,
+        } => serve(config.as_deref(), bind, debug).await,
         Command::Monitor { url, config } => {
             let url = match url {
                 Some(u) => normalize_url(&u),
@@ -411,6 +419,7 @@ async fn main() -> anyhow::Result<()> {
 async fn serve(
     config: Option<&std::path::Path>,
     bind_override: Option<String>,
+    debug: bool,
 ) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -562,6 +571,7 @@ async fn serve(
     ));
 
     let state = proxy::AppState {
+        debug_secret_logs: debug,
         runtime: reloader.shared.clone(),
         usage: usage.clone(),
         metrics: metrics.clone(),
