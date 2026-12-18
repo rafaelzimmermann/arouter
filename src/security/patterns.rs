@@ -390,6 +390,22 @@ fn is_valid_password_assignment_value(
     if !populated(v) {
         return false;
     }
+    // Commented configuration examples often use a short noun phrase as the
+    // value. Match the entire phrase so longer passphrases still get scanned.
+    if was_quoted && line_prefix.trim_start().starts_with('#') {
+        let mut words = v.split_ascii_whitespace();
+        if let (Some(modifier), Some(noun), None) = (words.next(), words.next(), words.next()) {
+            if ["the", "your", "example", "sample"]
+                .iter()
+                .any(|word| modifier.eq_ignore_ascii_case(word))
+                && ["secret", "password", "passphrase"]
+                    .iter()
+                    .any(|word| noun.eq_ignore_ascii_case(word))
+            {
+                return false;
+            }
+        }
+    }
     if was_quoted {
         return is_valid_password_field_value(v);
     }
