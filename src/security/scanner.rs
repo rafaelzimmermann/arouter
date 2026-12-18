@@ -7,6 +7,42 @@ use super::patterns::{self, Category, Match};
 use crate::config::SecurityConfig;
 use serde_json::Value;
 
+/// Why an inspection could not finish. Carried on the verdict so the
+/// rejection log can name the exact bound that tripped — previously
+/// `inspection_incomplete` gave no clue whether it was bytes, nodes,
+/// depth, an oversized embedded JSON candidate, or malformed data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncompleteCause {
+    /// Total inspected text bytes exceeded `Limits::bytes`.
+    Bytes,
+    /// JSON nodes walked exceeded `Limits::nodes`.
+    Nodes,
+    /// Nesting depth exceeded `Limits::depth`.
+    Depth,
+    /// A bracket-leading embedded JSON candidate exceeded
+    /// `Limits::embedded_bytes` before parsing.
+    EmbeddedBytes,
+    /// Malformed / duplicate-member / recursion-limited JSON in an
+    /// embedded candidate (`arguments`/`input`); never skipped.
+    MalformedEmbeddedJson,
+    /// The blocking scan exceeded the worker deadline.
+    Deadline,
+}
+
+impl IncompleteCause {
+    /// Fixed log/metric-safe cause label (never payload-derived).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            IncompleteCause::Bytes => "scan_bytes_limit",
+            IncompleteCause::Nodes => "scan_nodes_limit",
+            IncompleteCause::Depth => "scan_depth_limit",
+            IncompleteCause::EmbeddedBytes => "embedded_json_bytes_limit",
+            IncompleteCause::MalformedEmbeddedJson => "malformed_embedded_json",
+            IncompleteCause::Deadline => "scan_deadline",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Clean,
@@ -15,7 +51,9 @@ pub enum Verdict {
         location: String,
         matched_text: String,
     },
-    Incomplete,
+    Incomplete {
+        cause: IncompleteCause,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -27,11 +65,29 @@ pub struct Limits {
 }
 impl Default for Limits {
     fn default() -> Self {
+        // Raising these is cheap: measured scan cost is ~25 µs/KB release
+        // (docs/secret-detection-evaluation.md §Performance), and the 2 s
+        // worker deadline still bounds caller-visible latency. The old
+        // defaults (100k nodes / 64 KiB embedded) only covered ~5–6 MB of
+        // typical chat payloads and rejected large coding-agent contexts
+        // that are otherwise perfectly ordinary traffic.
         Self {
-            bytes: 16 * 1024 * 1024,
-            nodes: 100_000,
-            depth: 64,
-            embedded_bytes: 64 * 1024,
+            bytes: 64 * 1024 * 1024,
+            nodes: 1_000_000,
+            depth: 128,
+            embedded_bytes: 1024 * 1024,
+        }
+    }
+}
+
+impl Limits {
+    /// Effective limits for a request from the runtime security config.
+    pub fn from_config(cfg: &SecurityConfig) -> Self {
+        Self {
+            bytes: cfg.max_scan_bytes,
+            nodes: cfg.max_scan_nodes,
+            depth: cfg.max_scan_depth,
+            embedded_bytes: cfg.max_embedded_json_bytes,
         }
     }
 }
@@ -73,12 +129,12 @@ pub fn redact(value: &mut Value, cfg: &SecurityConfig, limits: Limits) -> Verdic
         cfg,
         remaining: limits,
         max_depth: limits.depth,
-        incomplete: false,
+        incomplete: None,
         first: None,
     };
     redactor.walk(value, "", None, 0);
-    if redactor.incomplete {
-        return Verdict::Incomplete;
+    if let Some(cause) = redactor.incomplete {
+        return Verdict::Incomplete { cause };
     }
     redactor
         .first
@@ -114,14 +170,18 @@ impl State<'_> {
         depth: usize,
     ) -> Option<Verdict> {
         if !self.charge(text.len()) {
-            return Some(Verdict::Incomplete);
+            return Some(Verdict::Incomplete {
+                cause: IncompleteCause::Bytes,
+            });
         }
         let trimmed = text.trim();
         let expected = matches!(field, Some("arguments" | "input"));
         let candidate = trimmed.starts_with('{') || trimmed.starts_with('[');
         let embedded = if candidate {
             if text.len() > self.remaining.embedded_bytes {
-                return Some(Verdict::Incomplete);
+                return Some(Verdict::Incomplete {
+                    cause: IncompleteCause::EmbeddedBytes,
+                });
             } else {
                 match serde_json::from_str::<PreservedValue>(trimmed) {
                     Ok(value) => Some(value.0),
@@ -130,7 +190,9 @@ impl State<'_> {
                             || error.to_string().contains("recursion limit")
                             || error.to_string().contains("duplicate member") =>
                     {
-                        return Some(Verdict::Incomplete)
+                        return Some(Verdict::Incomplete {
+                            cause: IncompleteCause::MalformedEmbeddedJson,
+                        })
                     }
                     Err(_) => None,
                 }
@@ -180,14 +242,23 @@ impl State<'_> {
         field: Option<&str>,
         depth: usize,
     ) -> Option<Verdict> {
-        if depth > self.max_depth || self.remaining.nodes == 0 {
-            return Some(Verdict::Incomplete);
+        if depth > self.max_depth {
+            return Some(Verdict::Incomplete {
+                cause: IncompleteCause::Depth,
+            });
+        }
+        if self.remaining.nodes == 0 {
+            return Some(Verdict::Incomplete {
+                cause: IncompleteCause::Nodes,
+            });
         }
         self.remaining.nodes -= 1;
         // Charge field context every time it is normalized by detection,
         // including repeated array elements under a long arbitrary key.
         if !self.charge(field.map_or(0, str::len)) {
-            return Some(Verdict::Incomplete);
+            return Some(Verdict::Incomplete {
+                cause: IncompleteCause::Bytes,
+            });
         }
         match value {
             Value::String(text) => self.text(text, path, field, depth),
@@ -310,7 +381,7 @@ struct Redactor<'a> {
     cfg: &'a SecurityConfig,
     remaining: Limits,
     max_depth: usize,
-    incomplete: bool,
+    incomplete: Option<IncompleteCause>,
     first: Option<(Category, String, String)>,
 }
 
@@ -325,8 +396,10 @@ impl Redactor<'_> {
         }
     }
 
-    fn over_budget(&mut self) -> bool {
-        self.incomplete = true;
+    fn over_budget(&mut self, cause: IncompleteCause) -> bool {
+        // first cause wins; later exhaustion is still failure but the
+        // diagnostic should name the bound that tripped first
+        self.incomplete.get_or_insert(cause);
         false
     }
 
@@ -340,14 +413,14 @@ impl Redactor<'_> {
     /// Redact every credential inside one text value; true when modified.
     fn text(&mut self, text: &mut String, path: &str, field: Option<&str>, depth: usize) -> bool {
         if !self.charge(text.len()) {
-            return self.over_budget();
+            return self.over_budget(IncompleteCause::Bytes);
         }
         let trimmed = text.trim();
         let expected = matches!(field, Some("arguments" | "input"));
         let candidate = trimmed.starts_with('{') || trimmed.starts_with('[');
         let embedded = if candidate {
             if text.len() > self.remaining.embedded_bytes {
-                return self.over_budget();
+                return self.over_budget(IncompleteCause::EmbeddedBytes);
             } else {
                 match serde_json::from_str::<PreservedValue>(trimmed) {
                     Ok(value) => Some(value.0),
@@ -356,7 +429,7 @@ impl Redactor<'_> {
                             || error.to_string().contains("recursion limit")
                             || error.to_string().contains("duplicate member") =>
                     {
-                        return self.over_budget();
+                        return self.over_budget(IncompleteCause::MalformedEmbeddedJson);
                     }
                     Err(_) => None,
                 }
@@ -409,14 +482,17 @@ impl Redactor<'_> {
     }
 
     fn walk(&mut self, value: &mut Value, path: &str, field: Option<&str>, depth: usize) -> bool {
-        if depth > self.max_depth || self.remaining.nodes == 0 {
-            return self.over_budget();
+        if depth > self.max_depth {
+            return self.over_budget(IncompleteCause::Depth);
+        }
+        if self.remaining.nodes == 0 {
+            return self.over_budget(IncompleteCause::Nodes);
         }
         self.remaining.nodes -= 1;
         // Charge field context every time it is normalized by detection,
         // including repeated array elements under a long arbitrary key.
         if !self.charge(field.map_or(0, str::len)) {
-            return self.over_budget();
+            return self.over_budget(IncompleteCause::Bytes);
         }
         match value {
             Value::String(text) => self.text(text, path, field, depth),
@@ -435,7 +511,7 @@ impl Redactor<'_> {
                     // Distinct secret keys can collide after redaction;
                     // suffix to keep both members.
                     if !self.charge(key.len()) {
-                        return self.over_budget();
+                        return self.over_budget(IncompleteCause::Bytes);
                     }
                     if let Some(Match { category, secret }) = patterns::detect(&key, None, self.cfg)
                     {
@@ -520,32 +596,43 @@ mod tests {
         // diagnostics/redaction, but locations never expose raw keys —
         // asserted above by the exact location equality.
     }
+    fn is_incomplete(v: &Verdict, want: IncompleteCause) -> bool {
+        matches!(v, Verdict::Incomplete { cause } if *cause == want)
+    }
     #[test]
-    fn limits_fail_closed() {
+    fn limits_fail_closed_with_a_named_cause() {
         let cfg = SecurityConfig::default();
-        for limits in [
-            Limits {
-                bytes: 0,
-                ..Limits::default()
-            },
-            Limits {
-                nodes: 0,
-                ..Limits::default()
-            },
-            Limits {
-                depth: 0,
-                ..Limits::default()
-            },
+        for (limits, cause) in [
+            (
+                Limits {
+                    bytes: 0,
+                    ..Limits::default()
+                },
+                IncompleteCause::Bytes,
+            ),
+            (
+                Limits {
+                    nodes: 0,
+                    ..Limits::default()
+                },
+                IncompleteCause::Nodes,
+            ),
+            (
+                Limits {
+                    depth: 0,
+                    ..Limits::default()
+                },
+                IncompleteCause::Depth,
+            ),
         ] {
-            assert_eq!(
-                scan(&json!({"messages":["hello"]}), &cfg, limits),
-                Verdict::Incomplete
-            );
+            let verdict = scan(&json!({"messages":["hello"]}), &cfg, limits);
+            assert!(is_incomplete(&verdict, cause), "{verdict:?}");
         }
-        assert_eq!(
-            inspect(json!({"arguments":"{malformed"})),
-            Verdict::Incomplete
-        );
+        let malformed = inspect(json!({"arguments":"{malformed"}));
+        assert!(is_incomplete(
+            &malformed,
+            IncompleteCause::MalformedEmbeddedJson
+        ));
     }
     #[test]
     fn ordinary_text_schemas_duplicates_and_parse_budget() {
@@ -565,23 +652,25 @@ mod tests {
             inspect(
                 json!({"arguments":"{\"password\":\"synthetic\",\"password\":\"<REDACTED>\"}"})
             ),
-            Verdict::Incomplete
+            Verdict::Incomplete {
+                cause: IncompleteCause::MalformedEmbeddedJson
+            }
         ));
         let limits = Limits {
             embedded_bytes: 8,
             ..Limits::default()
         };
-        assert_eq!(
-            scan(
+        assert!(is_incomplete(
+            &scan(
                 &json!({"arguments":"[1,2,3,4,5]"}),
                 &SecurityConfig::default(),
                 limits
             ),
-            Verdict::Incomplete
-        );
+            IncompleteCause::EmbeddedBytes
+        ));
         let key = "x".repeat(1000);
-        assert_eq!(
-            scan(
+        assert!(is_incomplete(
+            &scan(
                 &json!({key:["a","b","c"]}),
                 &SecurityConfig::default(),
                 Limits {
@@ -589,14 +678,17 @@ mod tests {
                     ..Limits::default()
                 }
             ),
-            Verdict::Incomplete
-        );
+            IncompleteCause::Bytes
+        ));
     }
 
     #[test]
     fn revision_three_regressions() {
         let duplicates = format!("{{{}\"x\":0}}", "\"x\":0,".repeat(5000));
-        assert_eq!(inspect(json!({"content":duplicates})), Verdict::Incomplete);
+        assert!(is_incomplete(
+            &inspect(json!({"content":duplicates})),
+            IncompleteCause::MalformedEmbeddedJson
+        ));
         assert!(matches!(
             inspect(json!({"password":"[12345]"})),
             Verdict::Detected {
@@ -608,8 +700,8 @@ mod tests {
             inspect(json!({"arguments":"{\"accountkey\":{\"type\":\"string\"}}"})),
             Verdict::Clean
         );
-        assert_eq!(
-            scan(
+        assert!(is_incomplete(
+            &scan(
                 &json!({"content":"{\"x\":123456789}"}),
                 &SecurityConfig::default(),
                 Limits {
@@ -617,8 +709,8 @@ mod tests {
                     ..Limits::default()
                 }
             ),
-            Verdict::Incomplete
-        );
+            IncompleteCause::EmbeddedBytes
+        ));
     }
 
     #[test]
@@ -707,17 +799,20 @@ mod tests {
         // budget exhaustion → Incomplete: a partially redacted payload is
         // never forwarded, callers fail closed exactly like `scan`
         let mut v = json!({"messages":["hello"]});
-        assert_eq!(
-            redact(
-                &mut v,
-                &SecurityConfig::default(),
-                Limits {
-                    bytes: 0,
-                    ..Limits::default()
-                }
-            ),
-            Verdict::Incomplete
+        let verdict = redact(
+            &mut v,
+            &SecurityConfig::default(),
+            Limits {
+                bytes: 0,
+                ..Limits::default()
+            },
         );
+        assert!(matches!(
+            verdict,
+            Verdict::Incomplete {
+                cause: IncompleteCause::Bytes
+            }
+        ));
         // numeric password fields become the placeholder string
         let mut v = json!({"password": 123456});
         assert!(matches!(

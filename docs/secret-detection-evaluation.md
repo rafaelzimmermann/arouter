@@ -106,24 +106,34 @@ ordinary chat messages, clean content; debug / release build):
 Scanning is ~linear in payload size (~25 µs/KB release). Worker admission
 and dispatch add sub-millisecond overhead on top.
 
-**Default budgets at 10 MB:** the default node budget (100k nodes) covers
-roughly 5–6 MB of typical chat-message payloads; a 10 MB many-node payload
-fails closed as `inspection_incomplete` (400) rather than being scanned.
-That is the documented trade: oversized inputs are rejected, never silently
-passed. Operators who routinely route multi-megabyte contexts can raise the
-budgets. The 2 s worker deadline bounds the caller's wait and response
+**Default budgets:** the raised defaults cover 10 MB many-node payloads:
+64 MiB bytes, 1,000,000 nodes, depth 128, and 1 MiB embedded-JSON
+candidates. (Originally 16 MiB / 100k nodes / depth 64 / 64 KiB; the
+100k-node budget only covered ~5–6 MB of typical chat messages, so large
+coding-agent contexts tripped `inspection_incomplete` even though a scan
+costs only ~25 µs/KB. A 10 MB scan is ~247 ms release, well inside the
+2 s worker deadline.) Every limit is configurable under `[security]`
+(`max_scan_bytes`, `max_scan_nodes`, `max_scan_depth`,
+`max_embedded_json_bytes`; zero fails validation at load) so operators
+can tighten or loosen without a rebuild. Crossing any budget still fails
+closed as `inspection_incomplete` (400), never silently passes; the
+rejection log names the exact cause (`scan_bytes_limit`,
+`scan_nodes_limit`, `scan_depth_limit`, `embedded_json_bytes_limit`,
+`malformed_embedded_json`, `scan_deadline`).
+
+The 2 s worker deadline bounds the caller's wait and response
 time — the underlying blocking scan may continue in its worker until it
 completes or exhausts the scan budgets (the permit is held until then),
 which is what keeps the process-wide worker bound honest.
 
 Resilience checks (all green, `tests/security_perf.rs`):
 
-- 10k-deep nesting trips the depth budget (64) and returns `Incomplete`
+- 10k-deep nesting trips the depth budget (128) and returns `Incomplete`
   immediately — no unbounded recursion. (The fixture runs on a dedicated
   large-stack thread because serde_json's own recursive *Drop* needs the
   stack; the scanner's recursion is bounded regardless.)
 - Malformed expected-arguments JSON and oversized bracket-leading candidates
-  fail closed (64 KiB embedded cap).
+  fail closed (default 1 MiB embedded cap; configurable).
 - 16 concurrent 2 MB scans with 4 worker permits (a cheap saturation
   fixture — the 10 MB variant is covered by the size-class benchmark):
   the 12 waiting requests return `ScanFailure::Overloaded` after the
@@ -142,6 +152,8 @@ Resilience checks (all green, `tests/security_perf.rs`):
 - Turn `detect_high_entropy = true` if unlabelled secrets under
   secret-named fields are a concern in your traffic; measured FP cost on
   clean corpus content is zero.
-- The 64 KiB embedded-JSON candidate cap and the byte/node/depth budgets
-  bound worst-case scan work; oversized inputs fail closed with
-  `inspection_incomplete` (400), never silently pass.
+- The embedded-JSON candidate cap and the byte/node/depth budgets
+  (configurable under `[security]`) bound worst-case scan work;
+  oversized inputs fail closed with
+  `inspection_incomplete` (400), never silently pass, and the rejection
+  log names the cause.

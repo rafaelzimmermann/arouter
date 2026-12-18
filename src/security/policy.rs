@@ -30,7 +30,7 @@ pub fn decide(
     }
     match verdict {
         Verdict::Clean => Decision::Allow,
-        Verdict::Incomplete => Decision::RejectIncomplete,
+        Verdict::Incomplete { .. } => Decision::RejectIncomplete,
         Verdict::Detected { .. } if !cfg.block_local && explicit_local && trusted => {
             Decision::TrustedLocalOnly
         }
@@ -109,7 +109,14 @@ mod tests {
                         }
                     );
                     assert_eq!(
-                        decide(&cfg, &Verdict::Incomplete, explicit, trusted),
+                        decide(
+                            &cfg,
+                            &Verdict::Incomplete {
+                                cause: crate::security::scanner::IncompleteCause::Bytes
+                            },
+                            explicit,
+                            trusted
+                        ),
                         Decision::RejectIncomplete
                     );
                     assert_eq!(

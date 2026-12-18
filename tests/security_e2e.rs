@@ -857,10 +857,14 @@ async fn profile_cross_pool_fallback_blocks_the_exemption() {
 
 #[tokio::test]
 async fn exhausted_inspection_limit_blocks_without_remote_requests() {
-    // >64 KiB embedded JSON candidate inside tool arguments: the scanner
-    // cap trips before parsing → 400 inspection_incomplete, zero hits
+    // embedded JSON candidate over the configured cap inside tool
+    // arguments: the scanner cap trips before parsing → 400
+    // inspection_incomplete, zero hits. The cap is lowered via the
+    // [security] budget knob so the fixture stays small; the default
+    // (1 MiB) is verified separately.
     let (base, hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.max_embedded_json_bytes = 64 * 1024;
     cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
     let t = test_app(cfg);
     let body = serde_json::json!({
@@ -880,9 +884,38 @@ async fn exhausted_inspection_limit_blocks_without_remote_requests() {
 }
 
 #[tokio::test]
+async fn large_tool_arguments_are_scanned_and_forwarded_not_rejected() {
+    // Regression for the raised budgets: a serialized tool-arguments
+    // candidate over the OLD 64 KiB cap but under the new 1 MiB default
+    // must be scanned (secret inside redacted), not rejected as
+    // inspection_incomplete.
+    let (base, bodies) = capturing_upstream().await;
+    let mut cfg = Config::default();
+    cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
+    let t = test_app(cfg);
+    let args = format!(
+        "{{\"pad\":\"{}\",\"password\":\"synthetic-secret\"}}",
+        "x".repeat(200_000)
+    );
+    let body = serde_json::json!({
+        "model": "B",
+        "messages": [],
+        "tools": [{"type": "function", "function": {"name": "f", "arguments": args}}]
+    })
+    .to_string();
+    let resp = post_json(&t.app, "/v1/chat/completions", body).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sent = bodies.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("[REDACTED]"), "secret must be redacted");
+    assert!(!sent[0].contains("synthetic-secret"));
+}
+
+#[tokio::test]
 async fn exact_incomplete_envelopes_for_both_wires() {
     let (base, _hits) = mock_upstream(StatusCode::OK, JSON_BODY).await;
     let mut cfg = Config::default();
+    cfg.security.max_embedded_json_bytes = 64 * 1024;
     cfg.models = vec![model("x/m", "B", &["quota"], &format!("{base}/v1"))];
     let t = test_app(cfg);
     let message =

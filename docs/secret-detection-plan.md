@@ -95,10 +95,14 @@ passwords, binary attachments and obfuscated credentials may evade these checks.
 
 ### Inspection limits
 
-The scanner currently caps embedded JSON candidates at 64 KiB before parsing.
+The scanner caps embedded JSON candidates before parsing (default 1 MiB,
+configurable via `[security] max_embedded_json_bytes`).
 Larger strings starting with `[` or `{` return an incomplete inspection result,
 even when they are prose rather than JSON. Ordinary smaller bracket-leading
 prose is scanned as text. Duplicate embedded JSON members also fail closed.
+All scan budgets are configurable (`max_scan_bytes`, `max_scan_nodes`,
+`max_scan_depth`, `max_embedded_json_bytes`); the rejection log names the
+exact cause that tripped.
 
 ## Client errors (block strategy only)
 

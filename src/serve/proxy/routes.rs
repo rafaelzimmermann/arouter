@@ -967,6 +967,12 @@ async fn handle_chat_restricted(
                     }
                     crate::security::worker::ScanFailure::Deadline => {
                         st.metrics.record_security_blocked("inspection_incomplete");
+                        tracing::warn!(
+                            event = "arouter_security_blocked",
+                            reason = "inspection_incomplete",
+                            cause = crate::security::scanner::IncompleteCause::Deadline.as_str(),
+                            "request blocked: secret inspection did not complete"
+                        );
                         return crate::security::policy::incomplete_error(wire == Wire::Anthropic);
                     }
                 }
@@ -992,8 +998,14 @@ async fn handle_chat_restricted(
         false
     } else {
         match &verdict {
-            crate::security::scanner::Verdict::Incomplete => {
+            crate::security::scanner::Verdict::Incomplete { cause } => {
                 st.metrics.record_security_blocked("inspection_incomplete");
+                tracing::warn!(
+                    event = "arouter_security_blocked",
+                    reason = "inspection_incomplete",
+                    cause = cause.as_str(),
+                    "request blocked: secret inspection did not complete"
+                );
                 return crate::security::policy::incomplete_error(wire == Wire::Anthropic);
             }
             crate::security::scanner::Verdict::Clean => false,
@@ -1024,7 +1036,7 @@ async fn handle_chat_restricted(
                             crate::security::scanner::scan(
                                 v,
                                 &rt.cfg.security,
-                                crate::security::scanner::Limits::default(),
+                                crate::security::scanner::Limits::from_config(&rt.cfg.security),
                             ) == crate::security::scanner::Verdict::Clean
                         })
                         .unwrap_or(false);
@@ -1306,6 +1318,11 @@ async fn handle_chat_restricted(
             // unreachable; fail closed regardless.
             _ => {
                 st.metrics.record_security_blocked("inspection_incomplete");
+                tracing::warn!(
+                    event = "arouter_security_blocked",
+                    reason = "inspection_incomplete",
+                    "request blocked: unexpected verdict at deferred policy stage"
+                );
                 return crate::security::policy::incomplete_error(wire == Wire::Anthropic);
             }
         }

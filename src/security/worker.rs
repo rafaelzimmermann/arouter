@@ -48,14 +48,15 @@ pub async fn inspect_with_deadline(
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut payload = payload;
+        let limits = Limits::from_config(&cfg);
         // `redact` sanitizes the payload in place (every match replaced
         // with [REDACTED]) and reports what was redacted; `block` only
         // produces a verdict and leaves the payload untouched. Either
         // way the verdict decides policy downstream.
         let verdict = if cfg.strategy.is_redact() {
-            scanner::redact(&mut payload, &cfg, Limits::default())
+            scanner::redact(&mut payload, &cfg, limits)
         } else {
-            scanner::scan(&payload, &cfg, Limits::default())
+            scanner::scan(&payload, &cfg, limits)
         };
         (payload, verdict)
     });

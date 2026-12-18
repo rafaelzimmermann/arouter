@@ -6,7 +6,7 @@
 //! CI machines) — they catch order-of-magnitude regressions, not jitter.
 
 use arouter::config::SecurityConfig;
-use arouter::security::scanner::{scan, Limits, Verdict};
+use arouter::security::scanner::{scan, IncompleteCause, Limits, Verdict};
 use arouter::security::worker;
 use std::time::{Duration, Instant};
 
@@ -42,12 +42,13 @@ fn bench(name: &str, payload: &serde_json::Value, limits: Limits) -> Duration {
 #[test]
 fn scan_latency_by_size_class() {
     // generous debug-build upper bounds per size class; the printed
-    // numbers are the documented measurements. 10KB–1MB use default
-    // budgets; 10MB needs scaled budgets (see below).
+    // numbers are the documented measurements. All classes including
+    // 10MB fit the default budgets since the limits were raised.
     for (name, target, bound) in [
         ("10KB", 10 * 1024, Duration::from_millis(100)),
         ("100KB", 100 * 1024, Duration::from_millis(500)),
         ("1MB", 1024 * 1024, Duration::from_secs(2)),
+        ("10MB", 10 * 1024 * 1024, Duration::from_secs(30)),
     ] {
         let payload = payload_of(target);
         let elapsed = bench(name, &payload, Limits::default());
@@ -56,25 +57,27 @@ fn scan_latency_by_size_class() {
             "{name} took {elapsed:?} (bound {bound:?}) — order-of-magnitude regression"
         );
     }
-    // 10MB of many small nodes exceeds the DEFAULT node budget
-    // (100k nodes ≈ 5–6MB of chat messages) and fails closed as
-    // Incomplete — documented behavior, not a leak. Measure the scan
-    // latency with budgets scaled for the size class.
+    // The raised default budgets cover 10MB contexts; an operator who
+    // wants the old fail-closed behavior at any size class can lower
+    // them (config test) or pass explicit limits — assert the boundary
+    // still fails closed with a named cause when exceeded.
     let ten_mb = payload_of(10 * 1024 * 1024);
-    assert_eq!(
-        scan(&ten_mb, &SecurityConfig::default(), Limits::default()),
-        Verdict::Incomplete,
-        "default budgets must fail closed at 10MB"
+    let verdict = scan(
+        &ten_mb,
+        &SecurityConfig::default(),
+        Limits {
+            nodes: 100_000,
+            ..Limits::default()
+        },
     );
-    let scaled = Limits {
-        nodes: 2_000_000,
-        bytes: 64 * 1024 * 1024,
-        ..Limits::default()
-    };
-    let elapsed = bench("10MB", &ten_mb, scaled);
     assert!(
-        elapsed < Duration::from_secs(30),
-        "10MB took {elapsed:?} — order-of-magnitude regression"
+        matches!(
+            verdict,
+            Verdict::Incomplete {
+                cause: IncompleteCause::Nodes
+            }
+        ),
+        "tiny node budget must fail closed with Nodes cause: {verdict:?}"
     );
 }
 
@@ -99,7 +102,15 @@ fn deeply_nested_payload_fails_closed_without_recursing_forever() {
         })
         .unwrap();
     let (verdict, elapsed) = handle.join().unwrap();
-    assert_eq!(verdict, Verdict::Incomplete);
+    assert!(
+        matches!(
+            verdict,
+            Verdict::Incomplete {
+                cause: IncompleteCause::Depth
+            }
+        ),
+        "{verdict:?}"
+    );
     assert!(
         elapsed < Duration::from_secs(2),
         "deep nesting took {elapsed:?}"
@@ -113,16 +124,27 @@ fn malformed_serialized_json_and_giant_embedded_candidates_fail_closed() {
     let malformed = serde_json::json!({"tools": [
         {"type": "function", "function": {"name": "f", "arguments": "{\"password\": \"x\" not json"}}
     ]});
-    assert_eq!(
-        scan(&malformed, &cfg, Limits::default()),
-        Verdict::Incomplete
+    assert!(
+        matches!(
+            scan(&malformed, &cfg, Limits::default()),
+            Verdict::Incomplete {
+                cause: IncompleteCause::MalformedEmbeddedJson
+            }
+        ),
+        "malformed embedded JSON must fail closed"
     );
-    // oversized bracket-leading candidate under a non-arguments field
-    let giant = format!("[{}]", "x".repeat(200_000));
+    // oversized bracket-leading candidate under a non-arguments field:
+    // exceeds the 1 MiB default embedded-JSON cap
+    let giant = format!("[{}]", "x".repeat(1_500_000));
     let oversized = serde_json::json!({"content": giant});
-    assert_eq!(
-        scan(&oversized, &cfg, Limits::default()),
-        Verdict::Incomplete
+    assert!(
+        matches!(
+            scan(&oversized, &cfg, Limits::default()),
+            Verdict::Incomplete {
+                cause: IncompleteCause::EmbeddedBytes
+            }
+        ),
+        "embedded candidate over the default cap must fail closed"
     );
 }
 

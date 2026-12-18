@@ -580,6 +580,16 @@ pub struct SecurityConfig {
     /// Off by default: unlabelled high-entropy strings overmatch hashes,
     /// UUIDs and encoded data.
     pub detect_high_entropy: bool,
+    /// Scan budget: total inspected text bytes (default 64 MiB).
+    pub max_scan_bytes: usize,
+    /// Scan budget: JSON nodes walked (default 1,000,000).
+    pub max_scan_nodes: usize,
+    /// Scan budget: maximum JSON nesting depth (default 128).
+    pub max_scan_depth: usize,
+    /// Scan budget: maximum size of a bracket-leading embedded JSON
+    /// candidate (e.g. serialized tool arguments) before parsing
+    /// (default 1 MiB).
+    pub max_embedded_json_bytes: usize,
 }
 
 impl Default for SecurityConfig {
@@ -594,7 +604,29 @@ impl Default for SecurityConfig {
             detect_tokens: true,
             detect_connection_strings: true,
             detect_high_entropy: false,
+            max_scan_bytes: 64 * 1024 * 1024,
+            max_scan_nodes: 1_000_000,
+            max_scan_depth: 128,
+            max_embedded_json_bytes: 1024 * 1024,
         }
+    }
+}
+
+impl SecurityConfig {
+    /// Fail-closed validation: every scan budget must be nonzero, or an
+    /// inspection could never complete.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("max_scan_bytes", self.max_scan_bytes),
+            ("max_scan_nodes", self.max_scan_nodes),
+            ("max_scan_depth", self.max_scan_depth),
+            ("max_embedded_json_bytes", self.max_embedded_json_bytes),
+        ] {
+            if value == 0 {
+                return Err(format!("security.{name} must be > 0"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1292,6 +1324,7 @@ impl Config {
                 }
             }
         }
+        self.security.validate()?;
         Ok(())
     }
 }
@@ -1947,6 +1980,10 @@ grades = { "y/super" = "Z9" }"#)
         assert!(s.detect_tokens);
         assert!(s.detect_connection_strings);
         assert!(!s.detect_high_entropy);
+        assert_eq!(s.max_scan_bytes, 64 * 1024 * 1024);
+        assert_eq!(s.max_scan_nodes, 1_000_000);
+        assert_eq!(s.max_scan_depth, 128);
+        assert_eq!(s.max_embedded_json_bytes, 1024 * 1024);
         // missing [security] section in a full config → defaults
         let mut c = Config::default();
         c.models = vec![model("x/m", "B", &["quota"])];
@@ -1976,6 +2013,29 @@ grades = { "y/super" = "Z9" }"#)
         assert_eq!(s.strategy, Strategy::Block);
         assert!(!s.block_local);
         assert!(toml::from_str::<SecurityConfig>("strategy = \"redact!\"").is_err());
+    }
+
+    #[test]
+    fn security_scan_budgets_parse_and_zero_fails_closed() {
+        let s: SecurityConfig = toml::from_str(
+            "max_scan_bytes = 4096\nmax_scan_nodes = 10\nmax_scan_depth = 4\nmax_embedded_json_bytes = 512",
+        )
+        .unwrap();
+        assert_eq!(s.max_scan_bytes, 4096);
+        assert_eq!(s.max_scan_nodes, 10);
+        assert_eq!(s.max_scan_depth, 4);
+        assert_eq!(s.max_embedded_json_bytes, 512);
+        assert!(s.validate().is_ok());
+        for field in [
+            "max_scan_bytes",
+            "max_scan_nodes",
+            "max_scan_depth",
+            "max_embedded_json_bytes",
+        ] {
+            let bad: SecurityConfig = toml::from_str(&format!("{field} = 0")).unwrap();
+            let err = bad.validate().unwrap_err();
+            assert!(err.contains(field), "{err}");
+        }
     }
 
     #[test]

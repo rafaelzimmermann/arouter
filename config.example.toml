@@ -300,6 +300,11 @@ detect_private_keys = true    # PEM and OpenSSH private key markers
 detect_tokens = true          # GitHub, GitLab, Slack token formats
 detect_connection_strings = true  # credentials in database URIs
 detect_high_entropy = false   # off by default: overmatches hashes, UUIDs, encoded data
+# Scan budgets (fail closed as inspection_incomplete when exceeded):
+max_scan_bytes = 67108864     # total inspected text bytes (64 MiB)
+max_scan_nodes = 1000000      # JSON nodes walked
+max_scan_depth = 128          # maximum JSON nesting depth
+max_embedded_json_bytes = 1048576  # embedded JSON candidate (e.g. tool arguments) cap (1 MiB)
 
 # A local engine can be marked as a trusted destination for requests that
 # contain detected credentials. Trust is explicit (default false) and
