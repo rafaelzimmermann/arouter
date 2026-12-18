@@ -40,6 +40,9 @@ impl Category {
 /// surrounding text that happens to contain one.
 pub fn is_placeholder(value: &str) -> bool {
     let v = value.trim().trim_matches(['\'', '"', '`']).trim();
+    if v == "…" {
+        return true;
+    }
     if v.is_empty() {
         return false;
     }
