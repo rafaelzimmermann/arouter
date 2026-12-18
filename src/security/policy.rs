@@ -42,18 +42,19 @@ const GUIDANCE: &str = "Request blocked because it contains a potential credenti
 
 /// Dedicated schema leaves existing wire_error behavior unchanged. Location
 /// is deliberately omitted: it is optional and cannot leak raw field names.
-pub fn secret_detected_body(anthropic: bool) -> Value {
+pub fn secret_detected_body(anthropic: bool, matched_text: &str) -> Value {
+    let message = format!("{GUIDANCE} Matched text: {matched_text}");
     if anthropic {
-        json!({"type":"error", "error":{"type":"invalid_request_error", "message":GUIDANCE}})
+        json!({"type":"error", "error":{"type":"invalid_request_error", "message":message}})
     } else {
-        json!({"error":{"type":"secret_detected", "code":"secret_detected", "message":GUIDANCE, "param":null}})
+        json!({"error":{"type":"secret_detected", "code":"secret_detected", "message":message, "param":null}})
     }
 }
 
-pub fn secret_detected_error(anthropic: bool) -> Response {
+pub fn secret_detected_error(anthropic: bool, matched_text: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
-        Json(secret_detected_body(anthropic)),
+        Json(secret_detected_body(anthropic, matched_text)),
     )
         .into_response()
 }

@@ -9,6 +9,7 @@ pub enum Verdict {
     Detected {
         category: Category,
         location: String,
+        matched_text: String,
     },
     Incomplete,
 }
@@ -101,6 +102,7 @@ impl State<'_> {
                 return Some(Verdict::Detected {
                     category,
                     location: path.into(),
+                    matched_text: trimmed.to_owned(),
                 });
             }
         }
@@ -115,6 +117,7 @@ impl State<'_> {
             return Some(Verdict::Detected {
                 category,
                 location: path.into(),
+                matched_text: text.to_owned(),
             });
         }
         // Tool arguments can contain serialized JSON. Parsing is bounded by

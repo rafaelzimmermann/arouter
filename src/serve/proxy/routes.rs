@@ -997,7 +997,11 @@ async fn handle_chat_restricted(
                 return crate::security::policy::incomplete_error(wire == Wire::Anthropic);
             }
             crate::security::scanner::Verdict::Clean => false,
-            crate::security::scanner::Verdict::Detected { category, location } => {
+            crate::security::scanner::Verdict::Detected {
+                category,
+                location,
+                matched_text,
+            } => {
                 let model_clean = payload
                     .get("model")
                     .map(|v| {
@@ -1021,9 +1025,13 @@ async fn handle_chat_restricted(
                         event = "arouter_security_blocked",
                         reason = category.as_str(),
                         location = %location,
+                        matched_text = %matched_text,
                         "request blocked by secret detection"
                     );
-                    return crate::security::policy::secret_detected_error(wire == Wire::Anthropic);
+                    return crate::security::policy::secret_detected_error(
+                        wire == Wire::Anthropic,
+                        matched_text,
+                    );
                 }
             }
         }
@@ -1261,17 +1269,31 @@ async fn handle_chat_restricted(
                 Some(crate::security::Restriction)
             }
             crate::security::policy::Decision::RejectDetected => {
-                if let crate::security::scanner::Verdict::Detected { category, location } = &verdict
+                if let crate::security::scanner::Verdict::Detected {
+                    category,
+                    location,
+                    matched_text,
+                } = &verdict
                 {
                     st.metrics.record_security_blocked(category.as_str());
                     tracing::warn!(
                         event = "arouter_security_blocked",
                         reason = category.as_str(),
                         location = %location,
+                        matched_text = %matched_text,
                         "request blocked by secret detection"
                     );
                 }
-                return crate::security::policy::secret_detected_error(wire == Wire::Anthropic);
+                let matched_text = match &verdict {
+                    crate::security::scanner::Verdict::Detected { matched_text, .. } => {
+                        matched_text.as_str()
+                    }
+                    _ => "",
+                };
+                return crate::security::policy::secret_detected_error(
+                    wire == Wire::Anthropic,
+                    matched_text,
+                );
             }
             // verdict is Detected here, so Allow/RejectIncomplete are
             // unreachable; fail closed regardless.
