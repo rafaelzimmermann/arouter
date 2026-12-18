@@ -17,11 +17,15 @@ pub enum ScanFailure {
     /// Admission or worker pool saturation — transient server state,
     /// surfaced as 503 `scan_overload`.
     Overloaded,
-    /// The blocking scan exceeded its deadline, or the worker failed.
+    /// The blocking scan exceeded its deadline.
     /// This is an inspection failure (400 `inspection_incomplete`),
     /// never worker saturation — a pathological payload must not be
     /// reported as a retryable overload.
     Deadline,
+    /// The blocking worker task panicked or was cancelled before returning
+    /// a verdict. Still fails closed as 400 `inspection_incomplete`, but
+    /// with its own cause so panics never masquerade as `scan_deadline`.
+    WorkerFailed,
 }
 
 /// Short bounded admission wait: overload fails closed. The permit lives in the blocking
@@ -63,7 +67,7 @@ pub async fn inspect_with_deadline(
     tokio::time::timeout(deadline, job)
         .await
         .map_err(|_| ScanFailure::Deadline)?
-        .map_err(|_| ScanFailure::Deadline)
+        .map_err(|_| ScanFailure::WorkerFailed)
 }
 
 #[cfg(test)]

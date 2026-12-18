@@ -27,6 +27,8 @@ pub enum IncompleteCause {
     MalformedEmbeddedJson,
     /// The blocking scan exceeded the worker deadline.
     Deadline,
+    /// The blocking scan worker panicked or aborted before producing a verdict.
+    WorkerFailed,
 }
 
 impl IncompleteCause {
@@ -39,6 +41,7 @@ impl IncompleteCause {
             IncompleteCause::EmbeddedBytes => "embedded_json_bytes_limit",
             IncompleteCause::MalformedEmbeddedJson => "malformed_embedded_json",
             IncompleteCause::Deadline => "scan_deadline",
+            IncompleteCause::WorkerFailed => "scan_worker_failed",
         }
     }
 }
@@ -827,5 +830,28 @@ mod tests {
         let mut v = json!({"content":"hello"});
         assert_eq!(redacted(&mut v), Verdict::Clean);
         assert_eq!(v, json!({"content":"hello"}));
+    }
+
+    #[test]
+    fn multibyte_utf8_scan_and_redaction_preserve_surrounding_text() {
+        let clean = json!({"messages":[{"content":"latency 25 ± 3 µs/KB: ok; tolerance ±= 5"}]});
+        assert_eq!(inspect(clean.clone()), Verdict::Clean);
+        let mut clean_redact = clean.clone();
+        assert_eq!(redacted(&mut clean_redact), Verdict::Clean);
+        assert_eq!(clean_redact, clean);
+
+        let mut with_secret =
+            json!({"messages":[{"content":"±password=synthetic-pass — keep ± intact"}]});
+        assert!(matches!(
+            redacted(&mut with_secret),
+            Verdict::Detected {
+                category: Category::Password,
+                ..
+            }
+        ));
+        assert_eq!(
+            with_secret["messages"][0]["content"],
+            json!("±password=[REDACTED] — keep ± intact")
+        );
     }
 }

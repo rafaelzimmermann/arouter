@@ -965,12 +965,19 @@ async fn handle_chat_restricted(
                         st.metrics.record_security_blocked("scan_overload");
                         return crate::security::policy::overload_error(wire == Wire::Anthropic);
                     }
-                    crate::security::worker::ScanFailure::Deadline => {
+                    crate::security::worker::ScanFailure::Deadline
+                    | crate::security::worker::ScanFailure::WorkerFailed => {
+                        let cause = match failure {
+                            crate::security::worker::ScanFailure::WorkerFailed => {
+                                crate::security::scanner::IncompleteCause::WorkerFailed
+                            }
+                            _ => crate::security::scanner::IncompleteCause::Deadline,
+                        };
                         st.metrics.record_security_blocked("inspection_incomplete");
                         tracing::warn!(
                             event = "arouter_security_blocked",
                             reason = "inspection_incomplete",
-                            cause = crate::security::scanner::IncompleteCause::Deadline.as_str(),
+                            cause = cause.as_str(),
                             "request blocked: secret inspection did not complete"
                         );
                         return crate::security::policy::incomplete_error(wire == Wire::Anthropic);

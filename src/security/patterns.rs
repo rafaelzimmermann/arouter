@@ -863,11 +863,11 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<M
             if (37..=40).contains(&word.len())
                 && word.as_bytes().get(4..6) == Some(b"Q~")
                 && word.as_bytes()[3].is_ascii_digit()
-                && word[..3]
-                    .bytes()
+                && word.as_bytes()[..3]
+                    .iter()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'~' | b'.'))
-                && word[6..]
-                    .bytes()
+                && word.as_bytes()[6..]
+                    .iter()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'~' | b'.' | b'-'))
                 && entropy(word) >= 3.0
             {
@@ -929,8 +929,14 @@ pub fn detect(text: &str, field: Option<&str>, cfg: &SecurityConfig) -> Option<M
         let line_slice = lookbehind.rsplit('\n').next().unwrap_or(lookbehind);
         let prefix = line_slice.trim_end().trim_end_matches(['\'', '"', '`']);
         let key_start = prefix
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .map_or(0, |p| p + 1);
+            .char_indices()
+            .rfind(|&(_, c)| !c.is_ascii_alphanumeric() && c != '_')
+            .map_or(0, |(p, c)| {
+                // The separator may be a multi-byte UTF-8 char (e.g. `±`):
+                // advance by its full encoded length, never `+ 1`, or the
+                // slices below panic on a non-char-boundary.
+                p + c.len_utf8()
+            });
         let key = &prefix[key_start..];
         let line_before_key = prefix[..key_start].trim_end_matches(['\'', '"', '`']);
         let category = if cfg.detect_passwords && secret_field(key) {
@@ -1546,5 +1552,61 @@ mod tests {
         assert_eq!(detect(value, None, &cfg), None);
         cfg.enabled = false;
         assert_eq!(detect("password=synthetic", None, &cfg), None);
+    }
+
+    #[test]
+    fn multibyte_utf8_near_assignments_and_boundaries_never_panics() {
+        let cfg = SecurityConfig::default();
+        // Production regression: multi-byte non-identifier chars (`±`, `—`,
+        // `…`, CJK, emoji) as the last separator before `=` / `:`, plus
+        // straddling the 256-byte lookbehind and 4096-byte lookahead windows.
+        for clean in [
+            "latency 25 ± 3 µs/KB: within budget".to_string(),
+            "tolerance ±= 5".to_string(),
+            "delta ± : 0.01".to_string(),
+            "x — = y".to_string(),
+            "日本語=テスト".to_string(),
+            "🔑: placeholder".to_string(),
+            "# ± \"password\" = \"the secret\"".to_string(),
+            "-----BEGIN ±-----".to_string(),
+            "🔑🔑Q~not-an-azure-secret-with-utf8-prefix".to_string(),
+            "https://hooks.slack.com/services/±/—/🔑".to_string(),
+            "postgres://u:apikey@db/±".to_string(),
+            format!("{}± = value", "±".repeat(200)),
+            format!("{}🔑: value", "🔑".repeat(100)),
+        ] {
+            assert_eq!(detect(&clean, None, &cfg), None, "{clean}");
+        }
+
+        // Credentials adjacent to multi-byte UTF-8 still match cleanly and
+        // extract only the credential value.
+        for (text, expected_cat, expected_secret) in [
+            (
+                "±password=synthetic-pass".to_string(),
+                Category::Password,
+                "synthetic-pass",
+            ),
+            (
+                "メモ—DB_PASSWORD=\"synthetic±pass\" # note".to_string(),
+                Category::Password,
+                "synthetic±pass",
+            ),
+            (
+                format!("{}±password=synthetic-pass", "—".repeat(120)),
+                Category::Password,
+                "synthetic-pass",
+            ),
+            (
+                format!("password=synthetic{}", "±".repeat(2500)),
+                Category::Password,
+                "", // truncated >4096-byte unclosed value conservatively matches
+            ),
+        ] {
+            let matched = detect(&text, None, &cfg).expect(&text);
+            assert_eq!(matched.category, expected_cat, "{text}");
+            if !expected_secret.is_empty() {
+                assert_eq!(matched.secret, expected_secret, "{text}");
+            }
+        }
     }
 }
